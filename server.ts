@@ -760,37 +760,60 @@ async function buildPdfBuffer(params: {
   return Buffer.concat(chunks);
 }
 
-// Initialize Firebase Admin SDK
+// Initialize Firebase Admin SDK (local file, Render env JSON, or GOOGLE_APPLICATION_CREDENTIALS)
 try {
-  let projectId = undefined;
+  let projectId: string | undefined = process.env.FIREBASE_PROJECT_ID;
   try {
     if (fs.existsSync('./firebase-applet-config.json')) {
       const config = JSON.parse(fs.readFileSync('./firebase-applet-config.json', 'utf8'));
-      projectId = config.projectId;
+      projectId = projectId || config.projectId;
     }
   } catch (e) {
-    console.warn("Could not read firebase-applet-config.json", e);
+    console.warn('Could not read firebase-applet-config.json', e);
   }
 
-  if (fs.existsSync('./serviceAccountKey.json')) {
+  const saFromEnv = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
+  if (saFromEnv) {
+    const serviceAccount = JSON.parse(saFromEnv) as Record<string, string>;
+    admin.initializeApp({
+      credential: admin.credential.cert(serviceAccount as admin.ServiceAccount),
+      projectId: projectId || serviceAccount.project_id,
+    });
+    console.log('Firebase Admin: credential from FIREBASE_SERVICE_ACCOUNT_JSON');
+  } else if (process.env.GOOGLE_APPLICATION_CREDENTIALS) {
+    const p = process.env.GOOGLE_APPLICATION_CREDENTIALS;
+    if (fs.existsSync(p)) {
+      admin.initializeApp({
+        credential: admin.credential.applicationDefault(),
+        projectId,
+      });
+      console.log('Firebase Admin: applicationDefault from GOOGLE_APPLICATION_CREDENTIALS');
+    } else {
+      console.warn('GOOGLE_APPLICATION_CREDENTIALS path not found:', p);
+      admin.initializeApp({ projectId });
+    }
+  } else if (fs.existsSync('./serviceAccountKey.json')) {
     const serviceAccount = JSON.parse(fs.readFileSync('./serviceAccountKey.json', 'utf8'));
     admin.initializeApp({
       credential: admin.credential.cert(serviceAccount),
-      projectId: projectId || serviceAccount.project_id
+      projectId: projectId || serviceAccount.project_id,
     });
-    console.log("Firebase Admin initialized with serviceAccountKey.json");
+    console.log('Firebase Admin: serviceAccountKey.json');
   } else {
-    // Fallback for AI Studio environment if serviceAccountKey.json is missing
-    admin.initializeApp({
-      projectId: projectId
-    });
-    console.log("Firebase Admin initialized with default credentials and projectId:", projectId);
+    admin.initializeApp({ projectId });
+    console.warn(
+      'Firebase Admin: no service account — set FIREBASE_SERVICE_ACCOUNT_JSON (Render) or serviceAccountKey.json (local). Token verify may fail.'
+    );
   }
 } catch (error) {
-  console.error("Error initializing Firebase Admin:", error);
+  console.error('Error initializing Firebase Admin:', error);
 }
 
 const upload = multer({ storage: multer.memoryStorage() });
+
+app.get('/health', (_req, res) => {
+  res.status(200).type('text').send('ok');
+});
 
 // Middleware to verify Firebase ID token
 const verifyToken = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
