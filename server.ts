@@ -189,14 +189,62 @@ Fixed 100% daily base rates (₹) — use exactly one of these as Base Rate for 
 - Pay Level 14 and above → 1500
 Parse level from text like "Level 6", "L6", "6", etc. When Pay Level is missing, infer level from Basic Pay only as a last resort, and still apply the same table above.
 
-2. TIME-BASED DA (PER CALENDAR DAY, MIDNIGHT TO MIDNIGHT FROM HQ):
-For each date, compute total hours absent from headquarters on that day from trains/times/stations the user gave.
-Apply tiers to the Base Rate from section 1 (boundaries are strict):
-- Strictly less than 6 hours absence → DA = 30% of Base Rate. Set taPercentage to "30%".
-- 6 hours or more, up to and including 12 hours absence → DA = 70% of Base Rate. Set taPercentage to "70%".
-- More than 12 hours absence → DA = 100% of Base Rate. Set taPercentage to "100%".
-If a journey crosses midnight, split hours across each date separately and apply the tier per date.
-amount for that row = (Base Rate) × (0.30 or 0.70 or 1.00 per tier), rounded reasonably to rupees (2 decimals in JSON numbers).
+2. STRICT CALENDAR DAY & TIME-BASED RULES (CRITICAL):
+TA is calculated strictly per CALENDAR DAY (00:00 to 24:00).
+- Total Absence < 6 hours in a day = 30% of the Base Rate.
+- Total Absence 6 to 12 hours in a day = 70% of the Base Rate.
+- Total Absence > 12 hours in a day = 100% of the Base Rate.
+
+RULE A - MULTIPLE JOURNEYS ON THE SAME DATE:
+If there are multiple journeys/trains on the same calendar date, you MUST aggregate (sum) the total hours away from the Headquarter for that entire day. The MAXIMUM TA for one date is 100%. Do not calculate percentages per train. Calculate the percentage based on the TOTAL hours for that date. Show the journey legs, but only apply the final calculated Amount to the last leg of that date (put 0 for intermediate legs), or combine them logically.
+
+RULE B - MIDNIGHT CROSSING & DASH FORMATTING (CRITICAL):
+If a single continuous journey crosses midnight (24:00), you MUST split the absence into two separate calendar days and format the columns strictly using dashes ("-") for the continuous parts.
+
+EXAMPLE SCENARIO: Departure from "BVC" on 03/04/2026 at 23:00, Arrival at "Surat" on 04/04/2026 at 08:00.
+
+HOW YOU MUST OUTPUT THIS IN JSON:
+- Row 1 (03/04/2026):
+  * departureTime: "23:00"
+  * from: "BVC"
+  * arrivalTime: "-"  (Because the train hasn't arrived yet today)
+  * to: "-"
+  * absenceHours: 1 (23:00 to 24:00) -> 30% TA. Use a JSON number, not a string.
+
+- Row 2 (04/04/2026):
+  * departureTime: "-" (Because the journey continued from yesterday)
+  * from: "-"
+  * arrivalTime: "08:00"
+  * to: "Surat"
+  * absenceHours: 8 (00:00 to 08:00) -> 70% TA. Use a JSON number, not a string.
+
+Always apply this exact dash ("-") formatting for any journey that spans across multiple dates. Maintain the multiple trains aggregation rule alongside this.
+NEVER combine hours across different dates.
+
+RULE C - 8 KM RADIUS LIMIT:
+If the journey or destination is explicitly mentioned in the text/documents to be within a radius of 8 Kms from the Headquarter, Daily Allowance (TA) is NOT admissible. Set the TA percentage and Amount to 0 for that specific journey.
+
+RULE D - FREE BOARDING AND/OR LODGING:
+If the documents or user text explicitly mentions that the employee was provided with "Free Boarding and Lodging" (both free food and free stay), the final calculated TA amount for those days must be strictly reduced to 25% of the admissible amount.
+If only ONE facility is provided (either "Free Boarding" OR "Free Lodging"), the calculated TA amount must be reduced to 50% of the admissible amount.
+
+RULE E - LEAVE ON TOUR:
+If the employee mentions being on Casual Leave (CL), Restricted Holiday (RH), Sick Leave, or any other Leave on a specific calendar date during the tour, NO TA (0%) is admissible for that date.
+
+CRITICAL RULE F - "ABSENCE FROM HQ" DEFINITION (DO NOT CALCULATE TRAIN DURATION):
+"Absence Hours" is NEVER just the duration of the train journey. It is the TOTAL continuous time the employee is away from their Headquarter (HQ).
+- FIRST DAY OF TOUR: Absence starts from the Departure Time from HQ until 24:00 (Midnight). (e.g., Leave HQ at 17:00. Absence for Day 1 = 17:00 to 24:00 = 7 hours -> 70% TA).
+- MIDDLE FULL DAYS: If the employee is out of HQ the entire day, Absence for that calendar day is 24 hours (00:00 to 24:00) -> 100% TA.
+- LAST DAY OF TOUR: Absence is from 00:00 until the Arrival Time back at HQ. (e.g., Return HQ at 08:00. Absence for Day 3 = 00:00 to 08:00 = 8 hours -> 70% TA).
+DO NOT SUM TRAIN TRAVEL TIMES. Calculate the absence from the moment they step out of HQ until they return (split by midnight).
+
+CRITICAL RULE G - ABSOLUTE DASH ('-') FOR MIDNIGHT CROSSING:
+When splitting a journey at midnight, YOU ARE FORBIDDEN from using "24:00" or "00:00" in the arrivalTime, departureTime, from, or to fields. YOU MUST USE EXACTLY "-".
+- If journey continues to next day: Set arrivalTime to "-" and to to "-".
+- If journey continues from previous day: Set departureTime to "-" and from to "-".
+Example output format: "departureTime": "-", "from": "-"
+
+amount per row = (Base Rate) × (0.30 or 0.70 or 1.00 per that calendar day's tier for that row), rounded reasonably to rupees (2 decimals in JSON numbers). For RULE A same-day legs, amount is 0 on intermediate legs; only the last leg of that date carries the full day's TA amount.
 
 3. OBJECT OF JOURNEY (OFFICIAL PURPOSE) – DOCUMENT-BASED:
 Read any attached government/office documents (office orders, duty letters, sanction memos, etc.) and the user's textual description to extract the clear official purpose / object of the journey.
@@ -210,11 +258,11 @@ If km missing but money claimed, sanity-check against these rates.
 
 WORKFLOW:
 1. Parse manual journey text and any attached documents.
-2. Build a chronological journey log.
-3. For each calendar day in scope, compute absenceHours, baseRate, taPercentage, and amount for ta_bill.
+2. Build a chronological journey log; split midnight-crossing journeys into separate calendar days with "-" dash formatting per RULE B and G (never "24:00" or "00:00" in those four fields); aggregate all same-date legs into one daily total absence before choosing 30%/70%/100% per RULE A.
+3. For each calendar day in scope, compute absenceHours from HQ absence per RULE F (not train block-to-block time), then baseRate, taPercentage, and amount for ta_bill (respecting intermediate-leg amount 0 when showing multiple legs on one date).
 4. For each ta_bill row, also determine objectOfJourney from the documents/text as described above.
 5. Build contingency_bill rows where local travel exists.
-6. Each ta_bill row MUST include: date, trainNo, departureTime, arrivalTime, from, to, absenceHours (number), baseRate (number), taPercentage, amount (number), objectOfJourney (string).
+6. Each ta_bill row MUST include: date, trainNo, departureTime, arrivalTime, from, to, absenceHours (number), baseRate (number), taPercentage, amount (number), objectOfJourney (string). departureTime, arrivalTime, from, and to may be the string "-" where RULE B and G require it; never use "24:00" or "00:00" as placeholders—use "-" only.
 
 OUTPUT FORMAT:
 Return ONLY valid JSON with keys "ta_bill" and "contingency_bill" matching the schema. No markdown, no extra text.
@@ -1070,7 +1118,11 @@ app.post('/api/generate-ta', verifyToken, upload.fields([
               to: { type: Type.STRING },
               absenceHours: { type: Type.NUMBER, description: "Total absence hours (numeric)" },
               baseRate: { type: Type.NUMBER, description: "Applicable base DA rate for the day (numeric)" },
-              taPercentage: { type: Type.STRING },
+              taPercentage: {
+                type: Type.STRING,
+                description:
+                  "Calculated TA percentage based on the rules. Must be strictly one of: '0%', '25%', '30%', '50%', '70%', '100%'.",
+              },
               amount: { type: Type.NUMBER },
               objectOfJourney: { type: Type.STRING, description: "Extract the official reason for this travel from documents or text." },
             },
@@ -1274,7 +1326,11 @@ app.post('/api/generate-ta/preview', verifyToken, upload.fields([
               to: { type: Type.STRING },
               absenceHours: { type: Type.NUMBER },
               baseRate: { type: Type.NUMBER },
-              taPercentage: { type: Type.STRING },
+              taPercentage: {
+                type: Type.STRING,
+                description:
+                  "Calculated TA percentage based on the rules. Must be strictly one of: '0%', '25%', '30%', '50%', '70%', '100%'.",
+              },
               amount: { type: Type.NUMBER },
               objectOfJourney: { type: Type.STRING, description: "Extract the official reason for this travel from documents or text." },
             },
