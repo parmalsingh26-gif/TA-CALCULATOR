@@ -1,0 +1,45 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "User profile details",
+      "type": "object",
+      "properties": {
+        "employeeName": { "type": "string" },
+        "basicPay": { "type": "string" },
+        "designation": { "type": "string" },
+        "department": { "type": "string" },
+        "pfNo": { "type": "string" },
+        "headquarter": { "type": "string" }
+      },
+      "required": ["employeeName", "basicPay", "designation", "department", "pfNo", "headquarter"]
+    },
+    "TABill": {
+      "title": "TABill",
+      "description": "Generated TA Bill summary",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "employeeName": { "type": "string" },
+        "designation": { "type": "string" },
+        "department": { "type": "string" },
+        "pfNo": { "type": "string" },
+        "monthYear": { "type": "string" },
+        "generatedDate": { "type": "string" },
+        "totalAmount": { "type": "number" },
+        "journeyCount": { "type": "number" }
+      },
+      "required": ["userId", "employeeName", "designation", "department", "pfNo", "monthYear", "generatedDate", "totalAmount", "journeyCount"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "User profiles"
+    },
+    "/ta_bills/{billId}": {
+      "schema": { "$ref": "#/entities/TABill" },
+      "description": "Generated TA bills"
+    }
+  }
+}

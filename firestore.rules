@@ -1,0 +1,64 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Helper Functions
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+    function isDocOwner() {
+      return isAuthenticated() && request.auth.uid == resource.data.userId;
+    }
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+    function isValidStringLength(field, minLen, maxLen) {
+      return request.resource.data[field] is string &&
+        request.resource.data[field].size() >= minLen &&
+        request.resource.data[field].size() <= maxLen;
+    }
+
+    // Domain Validators
+    function isValidUser(data) {
+      // Client profile defaults stored at users/{uid}
+      // Allow ticket/pass no and updatedAt for UI saves.
+      return hasOnlyAllowedFields(['employeeName', 'basicPay', 'designation', 'department', 'pfNo', 'ticketNo', 'headquarter', 'updatedAt']) &&
+             isValidStringLength('employeeName', 1, 100) &&
+             isValidStringLength('basicPay', 1, 20) &&
+             isValidStringLength('designation', 1, 100) &&
+             isValidStringLength('department', 1, 100) &&
+             isValidStringLength('pfNo', 1, 50) &&
+             isValidStringLength('ticketNo', 0, 50) &&
+             isValidStringLength('headquarter', 1, 100);
+    }
+
+    function isValidTABill(data) {
+      return hasOnlyAllowedFields(['userId', 'employeeName', 'designation', 'department', 'pfNo', 'monthYear', 'generatedDate', 'totalAmount', 'journeyCount']) &&
+             data.userId == request.auth.uid &&
+             isValidStringLength('employeeName', 1, 100) &&
+             isValidStringLength('designation', 1, 100) &&
+             isValidStringLength('department', 1, 100) &&
+             isValidStringLength('pfNo', 1, 50) &&
+             isValidStringLength('monthYear', 1, 20) &&
+             isValidStringLength('generatedDate', 1, 50) &&
+             data.totalAmount is number && data.totalAmount >= 0 &&
+             data.journeyCount is number && data.journeyCount >= 0;
+    }
+
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidUser(request.resource.data);
+      allow update: if isOwner(userId) && isValidUser(request.resource.data);
+      allow delete: if false;
+    }
+
+    match /ta_bills/{billId} {
+      allow read: if isDocOwner();
+      allow create: if isAuthenticated() && isValidTABill(request.resource.data);
+      allow update: if false; // TA bills are immutable once generated
+      allow delete: if isDocOwner();
+    }
+  }
+}

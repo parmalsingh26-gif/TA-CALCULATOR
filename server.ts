@@ -1,0 +1,1466 @@
+import express from 'express';
+import multer from 'multer';
+import { GoogleGenAI, Type } from '@google/genai';
+import ExcelJS from 'exceljs';
+import { createServer as createViteServer } from 'vite';
+import path from 'path';
+import admin from 'firebase-admin';
+import mongoose from 'mongoose';
+import PDFDocument from 'pdfkit';
+import { User } from './models/user.js';
+import { TABillHistory } from './models/taBillHistory.js';
+import fs from 'fs';
+import dotenv from 'dotenv';
+import net from 'net';
+import { fileURLToPath } from 'url';
+
+// Load environment variables from .env.local (preferred) or .env.
+// Be robust to different working directories by trying both:
+// - process.cwd() (how the process was launched)
+// - directory of this file (project root in this repo)
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const envCandidates = [
+  path.join(process.cwd(), '.env.local'),
+  path.join(process.cwd(), '.env'),
+  path.join(__dirname, '.env.local'),
+  path.join(__dirname, '.env'),
+];
+for (const envPath of envCandidates) {
+  dotenv.config({ path: envPath });
+}
+
+const app = express();
+const PREFERRED_PORT = Number(process.env.PORT) || 3005;
+
+console.log(
+  `Env loaded: GEMINI_API_KEY=${process.env.GEMINI_API_KEY ? 'set' : 'missing'}, PORT=${process.env.PORT || '(default)'}`
+);
+
+// Indian currency number to words (Rupees) with Lakhs/Crores.
+// Example: 5400 -> "Five Thousand Four Hundred Only"
+function numberToWords(num: number): string {
+  if (!Number.isFinite(num)) return 'Zero Only';
+  const n = Math.round(Math.abs(num));
+  if (n === 0) return 'Zero Only';
+
+  const ones = [
+    '',
+    'One',
+    'Two',
+    'Three',
+    'Four',
+    'Five',
+    'Six',
+    'Seven',
+    'Eight',
+    'Nine',
+    'Ten',
+    'Eleven',
+    'Twelve',
+    'Thirteen',
+    'Fourteen',
+    'Fifteen',
+    'Sixteen',
+    'Seventeen',
+    'Eighteen',
+    'Nineteen',
+  ];
+  const tens = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety'];
+
+  const twoDigits = (x: number) => {
+    if (x === 0) return '';
+    if (x < 20) return ones[x];
+    const t = Math.floor(x / 10);
+    const o = x % 10;
+    return `${tens[t]}${o ? ` ${ones[o]}` : ''}`;
+  };
+
+  const threeDigits = (x: number) => {
+    if (x === 0) return '';
+    const h = Math.floor(x / 100);
+    const r = x % 100;
+    const hPart = h ? `${ones[h]} Hundred` : '';
+    const rPart = r ? twoDigits(r) : '';
+    if (hPart && rPart) return `${hPart} ${rPart}`;
+    return hPart || rPart;
+  };
+
+  let remaining = n;
+  const parts: string[] = [];
+
+  const crore = Math.floor(remaining / 10000000);
+  remaining %= 10000000;
+  if (crore) parts.push(`${twoDigits(crore)} Crore`);
+
+  const lakh = Math.floor(remaining / 100000);
+  remaining %= 100000;
+  if (lakh) parts.push(`${twoDigits(lakh)} Lakh`);
+
+  const thousand = Math.floor(remaining / 1000);
+  remaining %= 1000;
+  if (thousand) parts.push(`${twoDigits(thousand)} Thousand`);
+
+  const hundredPart = threeDigits(remaining);
+  if (hundredPart) parts.push(hundredPart);
+
+  const words = parts.join(' ').replace(/\s+/g, ' ').trim();
+  return `${words} Only`;
+}
+
+type ProfilePayload = {
+  employeeName?: string;
+  basicPay?: string;
+  payLevel?: string;
+  designation?: string;
+  department?: string;
+  appointmentDate?: string;
+  pfNo?: string;
+  ticketNo?: string;
+  passNo?: string;
+  headquarter?: string;
+  monthYear?: string;
+};
+
+/** Persist enough data to rebuild the same TA workbook from history. */
+function snapshotForHistory(
+  profile: ProfilePayload,
+  travelData: { ta_bill?: unknown[]; contingency_bill?: unknown[] }
+) {
+  return {
+    profile: JSON.parse(JSON.stringify(profile)),
+    travelData: JSON.parse(
+      JSON.stringify({
+        ta_bill: travelData?.ta_bill ?? [],
+        contingency_bill: travelData?.contingency_bill ?? [],
+      })
+    ),
+  };
+}
+
+let mongoReady = false;
+
+async function connectMongo(): Promise<void> {
+  const uri = process.env.MONGODB_URI?.trim();
+  if (!uri) {
+    console.warn('MONGODB_URI not set; profile and bill history persistence are disabled.');
+    return;
+  }
+  try {
+    await mongoose.connect(uri);
+    mongoReady = true;
+    console.log('MongoDB connected.');
+  } catch (e) {
+    console.error('MongoDB connection failed:', e);
+    mongoReady = false;
+  }
+}
+
+function buildTaSystemPrompt(params: {
+  employeeName?: string;
+  basicPay?: string;
+  payLevel?: string;
+  designation?: string;
+}): string {
+  const { employeeName, basicPay, payLevel, designation } = params;
+  const pl = String(payLevel ?? '').trim() || '(not provided — infer cautiously from Basic Pay only if unavoidable)';
+  return `
+You are an Expert Indian Railways Traveling Allowance (TA) and Contingency Calculation Engine.
+Your job is to read the user's basic details, pay level, and raw travel details to strictly calculate TA and Contingency based on the 7th CPC and the revised rates effective from 01.01.2024 (when DA reached 50%).
+
+USER PROFILE:
+- Name: ${employeeName}
+- Basic Pay (reference): ${basicPay}
+- Designation: ${designation}
+ - T.No.: (provided directly in the user form; do not try to guess from documents)
+ - Pass No. / UPN No.: (provided directly in the user form; do not try to guess from documents)
+
+YOUR RESPONSIBILITY (do not offload math to the user):
+- The user supplies times, dates, stations, and narrative; YOU must infer/compute total absence hours per calendar day from HQ, choose the correct DA tier (30% / 70% / 100%), choose the correct daily Base Rate from Pay Level, compute each row's amount, and set taPercentage accordingly.
+- Never leave amounts or absence hours for the user to calculate. Every ta_bill row must have numeric absenceHours, baseRate, amount, and a taPercentage string ("30%", "70%", or "100%") matching the tier used.
+
+1. DAILY ALLOWANCE — 100% BASE RATE (from Pay Level only for TA math):
+Use the user's Pay Level: ${pl}.
+Fixed 100% daily base rates (₹) — use exactly one of these as Base Rate for that employee:
+- Pay Level 1–5 → 625
+- Pay Level 6–8 → 1000
+- Pay Level 9–11 → 1125
+- Pay Level 12–13 → 1250
+- Pay Level 14 and above → 1500
+Parse level from text like "Level 6", "L6", "6", etc. When Pay Level is missing, infer level from Basic Pay only as a last resort, and still apply the same table above.
+
+2. TIME-BASED DA (PER CALENDAR DAY, MIDNIGHT TO MIDNIGHT FROM HQ):
+For each date, compute total hours absent from headquarters on that day from trains/times/stations the user gave.
+Apply tiers to the Base Rate from section 1 (boundaries are strict):
+- Strictly less than 6 hours absence → DA = 30% of Base Rate. Set taPercentage to "30%".
+- 6 hours or more, up to and including 12 hours absence → DA = 70% of Base Rate. Set taPercentage to "70%".
+- More than 12 hours absence → DA = 100% of Base Rate. Set taPercentage to "100%".
+If a journey crosses midnight, split hours across each date separately and apply the tier per date.
+amount for that row = (Base Rate) × (0.30 or 0.70 or 1.00 per tier), rounded reasonably to rupees (2 decimals in JSON numbers).
+
+3. OBJECT OF JOURNEY (OFFICIAL PURPOSE) – DOCUMENT-BASED:
+Read any attached government/office documents (office orders, duty letters, sanction memos, etc.) and the user's textual description to extract the clear official purpose / object of the journey.
+Return this as a concise sentence or phrase in the field objectOfJourney for each ta_bill row (for example, "Inspection of XYZ", "Joining duty at ABC", "Official training at ..."). If documents describe a single overarching purpose, repeat that same purpose on each applicable day.
+
+4. CONTINGENCY / ROAD MILEAGE:
+Extract local travel from the user's text or attachments.
+- Auto-rickshaw / own scooter / similar → ₹15 per km.
+- Own car / taxi / similar → ₹30 per km.
+If km missing but money claimed, sanity-check against these rates.
+
+WORKFLOW:
+1. Parse manual journey text and any attached documents.
+2. Build a chronological journey log.
+3. For each calendar day in scope, compute absenceHours, baseRate, taPercentage, and amount for ta_bill.
+4. For each ta_bill row, also determine objectOfJourney from the documents/text as described above.
+5. Build contingency_bill rows where local travel exists.
+6. Each ta_bill row MUST include: date, trainNo, departureTime, arrivalTime, from, to, absenceHours (number), baseRate (number), taPercentage, amount (number), objectOfJourney (string).
+
+OUTPUT FORMAT:
+Return ONLY valid JSON with keys "ta_bill" and "contingency_bill" matching the schema. No markdown, no extra text.
+`;
+}
+
+type TABillRow = {
+  date: string;
+  trainNo: string;
+  departureTime: string;
+  arrivalTime: string;
+  from: string;
+  to: string;
+  absenceHours: number;
+  baseRate?: number;
+  taPercentage: string;
+  amount: number;
+  objectOfJourney?: string;
+};
+
+type ContingencyRow = {
+  date: string;
+  particulars: string;
+  km?: string;
+  rate?: string;
+  amount: number;
+};
+
+function excelColToNumber(letters: string): number {
+  let n = 0;
+  for (let i = 0; i < letters.length; i++) {
+    n = n * 26 + (letters.charCodeAt(i) - 64);
+  }
+  return n;
+}
+
+/** Medium outer border on a rectangular range (for signature boxes). */
+function applyOuterBorderMedium(
+  ws: ExcelJS.Worksheet,
+  startCol: string,
+  startRow: number,
+  endCol: string,
+  endRow: number
+) {
+  const sc = excelColToNumber(startCol);
+  const ec = excelColToNumber(endCol);
+  const medium = { style: 'thin' as const, color: { argb: 'FF333333' } };
+  for (let row = startRow; row <= endRow; row++) {
+    for (let c = sc; c <= ec; c++) {
+      const cell = ws.getRow(row).getCell(c);
+      const prev = cell.border || {};
+      cell.border = {
+        ...prev,
+        top: row === startRow ? medium : prev.top,
+        bottom: row === endRow ? medium : prev.bottom,
+        left: c === sc ? medium : prev.left,
+        right: c === ec ? medium : prev.right,
+      };
+    }
+  }
+}
+
+const TA_OBJECT_J_HEADER = 'यात्रा का उद्देश्य Object of journey';
+
+/** Excel column width (character units) from mixed Latin / Devanagari text — keeps Object of journey readable. */
+function widthForObjectOfJourneyColumn(header: string, rows: TABillRow[]): number {
+  const measure = (s: string) => {
+    let units = 0;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c >= 0x0900 && c <= 0x0dff) units += 1.28;
+      else if (c > 127) units += 1.15;
+      else units += 1;
+    }
+    return Math.ceil(units * 1.06 + 2.5);
+  };
+  let max = measure(header);
+  for (const d of rows) {
+    const t = String(d?.objectOfJourney ?? '');
+    if (t) max = Math.max(max, measure(t));
+  }
+  return Math.min(70, Math.max(26, max));
+}
+
+function buildExcelBuffer(params: {
+  profile: ProfilePayload;
+  taRows: TABillRow[];
+  contingencyRows: ContingencyRow[];
+  totalTaAmount: number;
+  totalContingencyAmount: number;
+}) {
+  const { profile, taRows, contingencyRows, totalTaAmount } = params;
+  const {
+    employeeName,
+    basicPay,
+    payLevel,
+    designation,
+    department,
+    appointmentDate,
+    pfNo,
+    ticketNo,
+    passNo,
+    headquarter,
+    monthYear,
+  } = profile;
+
+  const applyThinBorder = (cell: ExcelJS.Cell) => {
+    cell.border = {
+      top: { style: 'thin' },
+      left: { style: 'thin' },
+      bottom: { style: 'thin' },
+      right: { style: 'thin' },
+    };
+  };
+
+  const applyDoubleBottomBorder = (cell: ExcelJS.Cell) => {
+    cell.border = {
+      ...(cell.border || {}),
+      bottom: { style: 'double' },
+      left: cell.border?.left || { style: 'thin' },
+      right: cell.border?.right || { style: 'thin' },
+      top: cell.border?.top || { style: 'thin' },
+    };
+  };
+
+  const styleTableHeaderRow = (row: ExcelJS.Row) => {
+    row.eachCell((cell) => {
+      cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1F4E79' } };
+      cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+      applyThinBorder(cell);
+    });
+    row.height = 20;
+  };
+
+  const styleProfileLabel = (cell: ExcelJS.Cell) => {
+    cell.font = { bold: true, color: { argb: 'FF0F172A' } };
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF2F2F2' } };
+    cell.alignment = { vertical: 'middle', horizontal: 'left' };
+  };
+
+  const styleProfileValue = (cell: ExcelJS.Cell) => {
+    cell.alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
+  };
+
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = 'TA Bill Automator';
+  workbook.created = new Date();
+
+  // ---------------------------
+  // Worksheet 1: TA Bill (G.A. 31 style)
+  // ---------------------------
+  const ta = workbook.addWorksheet('TA Bill');
+  ta.views = [{ showGridLines: false }]; // Hide gridlines for a clean white paper look
+  ta.pageSetup.paperSize = 9; // A4
+  ta.pageSetup.orientation = 'landscape';
+  ta.pageSetup.fitToPage = true;
+  ta.pageSetup.fitToWidth = 1; // Force all columns to fit on 1 page wide
+  ta.pageSetup.fitToHeight = 0; // Allow multiple pages vertically if data is long
+  ta.pageSetup.margins = { left: 0.2, right: 0.2, top: 0.4, bottom: 0.4, header: 0, footer: 0 };
+  ta.pageSetup.printArea = `A1:J100`; // Dynamic based on your last row
+
+  // Column widths A-J (J sized from header + journey text after we know taRows)
+  ta.getColumn(1).width = 12;
+  ta.getColumn(2).width = 14;
+  ta.getColumn(3).width = 19; // wider so "Pass No./UPN No." label fits
+  ta.getColumn(4).width = 12; // pass / UPN value
+  ta.getColumn(5).width = 16;
+  ta.getColumn(6).width = 16;
+  ta.getColumn(7).width = 12;
+  ta.getColumn(8).width = 10;
+  ta.getColumn(9).width = 14;
+  ta.getColumn(10).width = widthForObjectOfJourneyColumn(TA_OBJECT_J_HEADER, taRows);
+
+  // Corners rows 1-2
+  ta.getCell('A1').value = 'प. रे.';
+  ta.getCell('A1').font = { bold: true };
+  ta.getCell('A2').value = 'W.R.';
+  ta.getCell('A2').font = { bold: true };
+
+  ta.getCell('J1').value = 'जी 37 एफ/आर 4 G 37 F/R4';
+  ta.getCell('J1').font = { bold: true };
+  ta.getCell('J1').alignment = { horizontal: 'right', vertical: 'middle' };
+  ta.getCell('J2').value = 'एस.आर.जी/जी.1677 S.R. G/G.1677';
+  ta.getCell('J2').font = { bold: true };
+  ta.getCell('J2').alignment = { horizontal: 'right', vertical: 'middle' };
+
+  // Title row 3 — both lines in one merged cell (no extra row; row 4+ stay fixed)
+  ta.mergeCells('A3:J3');
+  ta.getCell('A3').value =
+    'यात्रा-भत्ता विवरण TRAVELLING ALLOWANCE JOURNAL\nकिन नियमों से शासित RULES BY WHICH GOVERNED';
+  ta.getCell('A3').font = { bold: true, size: 13 };
+  ta.getCell('A3').alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+  ta.getRow(3).height = 44;
+
+  // Rows 4–5: bilingual paragraphs (full width A–J to match table)
+  for (const rr of [4, 5]) {
+    ta.mergeCells(`A${rr}:J${rr}`);
+    const c = ta.getCell(`A${rr}`);
+    c.alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
+    c.font = { size: 11 };
+  }
+  ta.getCell('A4').value = `${department || ''} शाखा Branch ${headquarter || ''} मंडल/जिले का सदर मुकाम Division/District Headquarters at ${headquarter || ''}`;
+  ta.getCell('A5').value = `काम का विवरण जिसके लिए Journal of duties performed by श्री. ${employeeName || ''} (PF No. ${pfNo || ''}) T.No.-${ticketNo || ''} ने for ${monthYear || ''} मे भत्ता मांगा है is claimed.`;
+  ta.getRow(4).height = 45;
+  ta.getRow(5).height = 45;
+
+  // Rows 6–7: profile grid — T.No., Pass/UPN, PF No., Basic Pay, Pay Level, Designation/Appointment
+  // Row 6 labels: A–D T.No./Pass; E–F PF No.; G–H Basic Pay; I–J Pay Level
+  ta.getCell('A6').value = 'T.No.';
+  styleProfileLabel(ta.getCell('A6'));
+  ta.getCell('C6').value = 'Pass No./UPN No.';
+  styleProfileLabel(ta.getCell('C6'));
+  ta.getCell('E6').value = 'PF No.';
+  styleProfileLabel(ta.getCell('E6'));
+  ta.getCell('G6').value = 'Basic Pay:';
+  styleProfileLabel(ta.getCell('G6'));
+  ta.getCell('I6').value = 'Pay Level:';
+  styleProfileLabel(ta.getCell('I6'));
+  // Row 6 values
+  ta.getCell('B6').value = ticketNo ?? '';
+  styleProfileValue(ta.getCell('B6'));
+  ta.getCell('D6').value = passNo ?? '';
+  styleProfileValue(ta.getCell('D6'));
+  ta.getCell('F6').value = pfNo ?? '';
+  styleProfileValue(ta.getCell('F6'));
+  ta.getCell('H6').value = basicPay ?? '';
+  styleProfileValue(ta.getCell('H6'));
+  ta.getCell('J6').value = payLevel ?? '';
+  styleProfileValue(ta.getCell('J6'));
+  ta.getRow(6).height = 24;
+
+  // Row 7: designation / appointment (bilingual line inside bordered profile block)
+  ta.mergeCells('A7:J7');
+  ta.getCell('A7').value = `पदनाम Designation- ${designation || ''} , नियुक्ति की तारीख Date of Appointment ${appointmentDate || ''}`;
+  ta.getCell('A7').alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
+  ta.getCell('A7').font = { size: 11 };
+  ta.getRow(7).height = 26;
+
+  // Thin border around entire profile block A4:J7 (matches columns A–J with data table)
+  for (let r = 4; r <= 7; r++) {
+    for (let c = 1; c <= 10; c++) {
+      applyThinBorder(ta.getRow(r).getCell(c));
+    }
+  }
+
+  // Spacer then table header row 9
+  ta.getRow(8).height = 6;
+  const headerRowIndex = 9;
+  ta.getRow(headerRowIndex).values = [
+    'Date',
+    'Train/Bus No',
+    'Dep. Time',
+    'Arr. Time',
+    'From',
+    'To',
+    'Absence Hrs',
+    'TA %',
+    'Amount (₹)',
+    TA_OBJECT_J_HEADER,
+  ];
+  styleTableHeaderRow(ta.getRow(headerRowIndex));
+
+  const jColWidth = ta.getColumn(10).width ?? 30;
+  const approxCharsPerWrappedLine = Math.max(10, Math.floor(Number(jColWidth) * 1.12));
+
+  const dataStartRow = headerRowIndex + 1;
+  let rowIndex = dataStartRow;
+  for (const d of taRows) {
+    const row = ta.getRow(rowIndex++);
+    row.getCell(1).value = d?.date ?? null;
+    row.getCell(2).value = d?.trainNo ?? null;
+    row.getCell(3).value = d?.departureTime ?? null;
+    row.getCell(4).value = d?.arrivalTime ?? null;
+    row.getCell(5).value = d?.from ?? null;
+    row.getCell(6).value = d?.to ?? null;
+    row.getCell(7).value = Number(d?.absenceHours ?? 0) || 0;
+    row.getCell(8).value = d?.taPercentage ?? null;
+    row.getCell(9).value = Number(d?.amount ?? 0) || 0;
+    row.getCell(10).value = d?.objectOfJourney ?? null;
+
+    for (let c = 1; c <= 10; c++) {
+      const cell = row.getCell(c);
+      applyThinBorder(cell);
+      const isNumeric = c === 7 || c === 9;
+      cell.alignment = {
+        vertical: 'middle',
+        horizontal: isNumeric ? 'right' : 'left',
+        wrapText: true,
+      };
+    }
+    row.getCell(7).numFmt = '0.00';
+    row.getCell(9).numFmt = '#,##0.00';
+    const ojText = String(d?.objectOfJourney ?? '');
+    const wrapLines = ojText ? Math.ceil(ojText.length / approxCharsPerWrappedLine) : 1;
+    row.height = Math.min(120, Math.max(18, 12 + wrapLines * 14));
+    row.commit();
+  }
+
+  const totalRowIndex = rowIndex;
+  const totalRow = ta.getRow(totalRowIndex);
+  totalRow.getCell(8).value = 'GRAND TOTAL';
+  totalRow.getCell(8).font = { bold: true };
+  totalRow.getCell(8).alignment = { vertical: 'middle', horizontal: 'right' };
+  totalRow.getCell(9).value = { formula: `SUM(I${dataStartRow}:I${totalRowIndex - 1})` };
+  totalRow.getCell(9).font = { bold: true };
+  totalRow.getCell(9).numFmt = '#,##0.00';
+  for (let c = 1; c <= 10; c++) applyThinBorder(totalRow.getCell(c));
+  applyDoubleBottomBorder(totalRow.getCell(9));
+  totalRow.height = 18;
+  totalRow.commit();
+
+  const wordsRowIndex = totalRowIndex + 1;
+  ta.mergeCells(`A${wordsRowIndex}:J${wordsRowIndex}`);
+  ta.getCell(`A${wordsRowIndex}`).value = `Total Amount in Words: ${numberToWords(totalTaAmount)}`;
+  ta.getCell(`A${wordsRowIndex}`).font = { bold: true, italic: true, size: 11 };
+  ta.getCell(`A${wordsRowIndex}`).alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
+  ta.getRow(wordsRowIndex).height = 18;
+
+  // Thin borders on declaration / spacer / note rows, columns A–I only (column J left open for journey text alignment)
+  const applyRowBorderAthroughI = (rowNum: number) => {
+    for (let c = 1; c <= 9; c++) applyThinBorder(ta.getRow(rowNum).getCell(c));
+  };
+
+  /** Only column I — vertical seam beside journey column (rows align with typical sheet rows 15,18–20,22–23). */
+  const applyColumnIBorderOnly = (rowNum: number) => {
+    applyThinBorder(ta.getRow(rowNum).getCell(9));
+  };
+
+  // Declaration block + signatures + NOTE (same as in-route)
+  let r = wordsRowIndex + 2;
+  applyRowBorderAthroughI(wordsRowIndex + 1);
+  applyColumnIBorderOnly(wordsRowIndex + 1);
+  ta.mergeCells(`A${r}:J${r}`);
+  ta.getCell(`A${r}`).value =
+    'मैं प्रमाणित करता हूँ कि उपर्युक्त कर्मचारी बिल में दिए गए समय के लिए रेलवे के काम से सदर मुकाम स्टेशन से बाहर गया था। उसने रेल/स्टीमर/सड़क/हवाई जहाज में जो यात्रा की है उसके लिए उसे सरकारी स्थानीय निधि से मुक्त टिकट दिया गया/नहीं दिया गया, मुफ्त सवारी दी गयी/नहीं दी गयी।';
+  ta.getCell(`A${r}`).alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
+  ta.getCell(`A${r}`).font = { size: 11 };
+  ta.getRow(r).height = 55;
+
+  ta.mergeCells(`A${r + 1}:J${r + 1}`);
+  ta.getCell(`A${r + 1}`).value =
+    'I hereby certify that the above mentioned as absent on duty from his Headquarter’s station during the period charged for in the bill on railway business and that the officer performed the journey by Railway/See/Road/Air and was allowed/not allowed free pass or locomotion at the expenses of Government Local Fund.';
+  ta.getCell(`A${r + 1}`).alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
+  ta.getCell(`A${r + 1}`).font = { size: 11 };
+  ta.getRow(r + 1).height = 55;
+
+  applyRowBorderAthroughI(r);
+  applyRowBorderAthroughI(r + 1);
+  applyRowBorderAthroughI(r + 2);
+  applyRowBorderAthroughI(r + 3);
+  applyRowBorderAthroughI(r + 4); // third blank row before signature row
+  applyColumnIBorderOnly(wordsRowIndex + 4);
+  applyColumnIBorderOnly(wordsRowIndex + 5);
+  applyColumnIBorderOnly(wordsRowIndex + 6);
+
+  // Signature grid after 3 blank rows: A–C | D–F | G–I | J (claiming TA only in col J)
+  r = r + 1 + 4;
+  const sigAlign = { horizontal: 'center' as const, vertical: 'bottom' as const, wrapText: true };
+  const sigFont = { bold: true };
+
+  ta.mergeCells(`A${r}:C${r}`);
+  ta.getCell(`A${r}`).value = 'प्रति हस्ताक्षर\nCountersigned.';
+  ta.getCell(`A${r}`).font = sigFont;
+  ta.getCell(`A${r}`).alignment = sigAlign;
+
+  ta.mergeCells(`D${r}:F${r}`);
+  ta.getCell(`D${r}`).value = 'नियंत्रक अधिकारी\nControlling Officer.';
+  ta.getCell(`D${r}`).font = sigFont;
+  ta.getCell(`D${r}`).alignment = sigAlign;
+
+  ta.mergeCells(`G${r}:I${r}`);
+  ta.getCell(`G${r}`).value = 'कार्यालय के प्रधान के हस्ताक्षर\nSignature of Head of Office.';
+  ta.getCell(`G${r}`).font = sigFont;
+  ta.getCell(`G${r}`).alignment = sigAlign;
+
+  ta.getCell(`J${r}`).value = 'यात्रा भत्ता लेनेवाले के हस्ताक्षर\nSignature of Officer Claiming TA';
+  ta.getCell(`J${r}`).font = sigFont;
+  ta.getCell(`J${r}`).alignment = sigAlign;
+  ta.getRow(r).height = 100;
+  applyOuterBorderMedium(ta, 'A', r, 'C', r);
+  applyOuterBorderMedium(ta, 'D', r, 'F', r);
+  applyOuterBorderMedium(ta, 'G', r, 'I', r);
+  applyOuterBorderMedium(ta, 'J', r, 'J', r);
+
+  const signatureRowIndex = r;
+  applyColumnIBorderOnly(signatureRowIndex + 1);
+  applyColumnIBorderOnly(signatureRowIndex + 2);
+
+  // NOTE block after 2 blank rows
+  r = r + 3;
+  ta.mergeCells(`A${r}:J${r}`);
+  ta.getCell(`A${r}`).value =
+    'नोट: एक रेलवे से दूसरे रेलवे में बदली होने पर जो यात्रा भत्ता मांगा जाए, उस बिल में वह स्पष्ट लिख देना चाहिए कि सरकार की और से यात्रा के लिए मुफ्त टिकट या मुफ्त सवारी दी गयी या नहीं दी गयी।';
+  ta.getCell(`A${r}`).alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
+  ta.getCell(`A${r}`).font = { italic: true, size: 10 };
+  ta.getRow(r).height = 45;
+
+  ta.mergeCells(`A${r + 1}:J${r + 1}`);
+  ta.getCell(`A${r + 1}`).value =
+    'Note: On T.A Bills of transfer from one railway to another, a certificate whether of not a free pass or locomotion at government expense was allowed should be recorded.';
+  ta.getCell(`A${r + 1}`).alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
+  ta.getCell(`A${r + 1}`).font = { italic: true, size: 10 };
+  ta.getRow(r + 1).height = 45;
+  applyRowBorderAthroughI(signatureRowIndex + 1);
+  applyRowBorderAthroughI(signatureRowIndex + 2);
+  applyRowBorderAthroughI(r);
+  applyRowBorderAthroughI(r + 1);
+  // Ensure the print/PDF area always includes the full signature + note section even when
+  // the TA table pushes content below row 100.
+  ta.pageSetup.printArea = `A1:J${r + 1}`;
+
+  // ---------------------------
+  // Worksheet 2: Contingency (premium)
+  // ---------------------------
+  const cont = workbook.addWorksheet('Contingency');
+  cont.views = [{ showGridLines: false }];
+  cont.pageSetup = { paperSize: 9, orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0 };
+  cont.getColumn(1).width = 12;
+  cont.getColumn(2).width = 44;
+  cont.getColumn(3).width = 10;
+  cont.getColumn(4).width = 12;
+  cont.getColumn(5).width = 14;
+
+  cont.mergeCells('A1:E2');
+  cont.getCell('A1').value = 'CONTINGENCY EXPENSES';
+  cont.getCell('A1').font = { bold: true, size: 18, color: { argb: 'FF002060' } };
+  cont.getCell('A1').alignment = { vertical: 'middle', horizontal: 'center' };
+  cont.getRow(1).height = 24;
+  cont.getRow(2).height = 20;
+  for (let c = 1; c <= 5; c++) cont.getRow(2).getCell(c).border = { bottom: { style: 'thick', color: { argb: 'FF002060' } } };
+
+  const cHeader = 10;
+  cont.getRow(cHeader).values = ['Date', 'Particulars', 'KM', 'Rate/Km', 'Amount (₹)'];
+  styleTableHeaderRow(cont.getRow(cHeader));
+  const cStart = cHeader + 1;
+  let cr = cStart;
+  for (const d of contingencyRows) {
+    const row = cont.getRow(cr++);
+    row.getCell(1).value = d?.date ?? null;
+    row.getCell(2).value = d?.particulars ?? null;
+    row.getCell(3).value = d?.km ?? null;
+    row.getCell(4).value = d?.rate ?? null;
+    row.getCell(5).value = Number(d?.amount ?? 0) || 0;
+    for (let c = 1; c <= 5; c++) {
+      const cell = row.getCell(c);
+      applyThinBorder(cell);
+      cell.alignment = { vertical: 'middle', horizontal: c === 5 ? 'right' : 'left', wrapText: true };
+    }
+    row.getCell(5).numFmt = '#,##0.00';
+    row.height = 18;
+    row.commit();
+  }
+  const cTotalRow = cont.getRow(cr);
+  cTotalRow.getCell(4).value = 'GRAND TOTAL';
+  cTotalRow.getCell(4).font = { bold: true };
+  cTotalRow.getCell(4).alignment = { vertical: 'middle', horizontal: 'right' };
+  cTotalRow.getCell(5).value = { formula: `SUM(E${cStart}:E${cr - 1})` };
+  cTotalRow.getCell(5).font = { bold: true };
+  cTotalRow.getCell(5).numFmt = '#,##0.00';
+  for (let c = 1; c <= 5; c++) applyThinBorder(cTotalRow.getCell(c));
+  applyDoubleBottomBorder(cTotalRow.getCell(5));
+  cTotalRow.height = 18;
+  cTotalRow.commit();
+
+  return workbook.xlsx.writeBuffer();
+}
+
+async function buildPdfBuffer(params: {
+  profile: ProfilePayload;
+  taRows: TABillRow[];
+  contingencyRows: ContingencyRow[];
+  totalTaAmount: number;
+  totalContingencyAmount: number;
+}) {
+  // Simple, reliable PDF export (table-style) – keeps numbers strict.
+  const { profile, taRows, contingencyRows, totalTaAmount, totalContingencyAmount } = params;
+  const doc = new PDFDocument({ size: 'A4', layout: 'landscape', margin: 30 });
+  const chunks: Buffer[] = [];
+  doc.on('data', (c) => chunks.push(c));
+
+  doc.fontSize(18).fillColor('#002060').text('TRAVELLING ALLOWANCE JOURNAL', { align: 'center' });
+  doc.moveDown(0.6);
+
+  doc.fontSize(10).fillColor('#000000');
+  doc.text(`Name: ${profile.employeeName || ''}    Designation: ${profile.designation || ''}`);
+  doc.text(`Basic Pay: ${profile.basicPay || ''}    Pay Level: ${profile.payLevel || ''}    Department: ${profile.department || ''}`);
+  doc.text(`PF/PRAN: ${profile.pfNo || ''}    Ticket/Pass: ${profile.ticketNo || ''}`);
+  doc.text(`Month/Year: ${profile.monthYear || ''}    Headquarter: ${profile.headquarter || ''}`);
+  doc.moveDown(0.6);
+
+  const startX = doc.x;
+  const startY = doc.y;
+  const colWidths = [70, 90, 70, 70, 90, 90, 80, 60, 80];
+  const headers = ['Date', 'Train/Bus', 'Dep', 'Arr', 'From', 'To', 'Absence', 'TA %', 'Amount'];
+
+  const rowH = 18;
+  const drawRow = (y: number, cells: string[], bold = false) => {
+    let x = startX;
+    doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(9);
+    for (let i = 0; i < cells.length; i++) {
+      doc.rect(x, y, colWidths[i], rowH).stroke();
+      doc.text(cells[i], x + 4, y + 5, { width: colWidths[i] - 8, align: i === 8 ? 'right' : 'left' });
+      x += colWidths[i];
+    }
+  };
+
+  drawRow(startY, headers, true);
+  let y = startY + rowH;
+  for (const r of taRows) {
+    drawRow(y, [
+      r.date || '',
+      r.trainNo || '',
+      r.departureTime || '',
+      r.arrivalTime || '',
+      r.from || '',
+      r.to || '',
+      String(Number(r.absenceHours ?? 0).toFixed(2)),
+      r.taPercentage || '',
+      String(Number(r.amount ?? 0).toFixed(2)),
+    ]);
+    y += rowH;
+    if (y > doc.page.height - 80) {
+      doc.addPage();
+      y = 60;
+      drawRow(y, headers, true);
+      y += rowH;
+    }
+  }
+
+  drawRow(y, ['', '', '', '', '', '', '', 'TOTAL', String(Number(totalTaAmount).toFixed(2))], true);
+  y += rowH + 10;
+  doc.font('Helvetica-Bold').text(`Total Amount in Words: ${numberToWords(totalTaAmount)}`);
+  y += 30;
+
+  doc.moveDown(1);
+  doc.font('Helvetica-Bold').text('Contingency Expenses', { align: 'center' });
+  doc.moveDown(0.3);
+  doc.font('Helvetica').text(`Total: ${Number(totalContingencyAmount).toFixed(2)}`);
+
+  doc.end();
+  await new Promise<void>((resolve) => doc.on('end', resolve));
+  return Buffer.concat(chunks);
+}
+
+// Initialize Firebase Admin SDK
+try {
+  let projectId = undefined;
+  try {
+    if (fs.existsSync('./firebase-applet-config.json')) {
+      const config = JSON.parse(fs.readFileSync('./firebase-applet-config.json', 'utf8'));
+      projectId = config.projectId;
+    }
+  } catch (e) {
+    console.warn("Could not read firebase-applet-config.json", e);
+  }
+
+  if (fs.existsSync('./serviceAccountKey.json')) {
+    const serviceAccount = JSON.parse(fs.readFileSync('./serviceAccountKey.json', 'utf8'));
+    admin.initializeApp({
+      credential: admin.credential.cert(serviceAccount),
+      projectId: projectId || serviceAccount.project_id
+    });
+    console.log("Firebase Admin initialized with serviceAccountKey.json");
+  } else {
+    // Fallback for AI Studio environment if serviceAccountKey.json is missing
+    admin.initializeApp({
+      projectId: projectId
+    });
+    console.log("Firebase Admin initialized with default credentials and projectId:", projectId);
+  }
+} catch (error) {
+  console.error("Error initializing Firebase Admin:", error);
+}
+
+const upload = multer({ storage: multer.memoryStorage() });
+
+// Middleware to verify Firebase ID token
+const verifyToken = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
+  // Local/dev escape hatch when Firebase token verification isn't available (e.g. no DNS/network).
+  // Set DISABLE_AUTH=1 in env to bypass auth checks.
+  if (process.env.DISABLE_AUTH === '1') {
+    (req as any).user = { uid: 'dev-user' };
+    return next();
+  }
+
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Unauthorized: Missing or invalid token' });
+  }
+
+  const token = authHeader.split('Bearer ')[1];
+  try {
+    const decodedToken = await admin.auth().verifyIdToken(token);
+    (req as any).user = decodedToken;
+    next();
+  } catch (error) {
+    console.error('Error verifying token:', error);
+    return res.status(401).json({ error: 'Unauthorized: Invalid token' });
+  }
+};
+
+app.get('/api/settings', verifyToken, async (req, res) => {
+  try {
+    if (!mongoReady) {
+      return res.json({});
+    }
+    const uid = (req as any).user.uid;
+    const doc = await User.findOne({ uid }).lean();
+    if (!doc) return res.json({});
+    const { _id, __v, ...rest } = doc as Record<string, unknown>;
+    res.json(rest);
+  } catch (e: any) {
+    console.error('GET /api/settings:', e);
+    res.status(500).json({ error: e.message || 'Failed to load settings' });
+  }
+});
+
+app.post('/api/settings', verifyToken, express.json({ limit: '64kb' }), async (req, res) => {
+  try {
+    if (!mongoReady) {
+      return res.status(503).json({ error: 'Database unavailable. Set MONGODB_URI.' });
+    }
+    const uid = (req as any).user.uid;
+    const email = (req as any).user.email || req.body?.email || '';
+    const {
+      employeeName = '',
+      basicPay = '',
+      payLevel = '',
+      designation = '',
+      department = '',
+      pfNo = '',
+      ticketNo = '',
+      passNo = '',
+      headquarter = '',
+      appointmentDate = '',
+    } = req.body || {};
+
+    await User.findOneAndUpdate(
+      { uid },
+      {
+        uid,
+        email,
+        employeeName,
+        basicPay,
+        payLevel,
+        designation,
+        department,
+        pfNo,
+        ticketNo,
+        passNo,
+        headquarter,
+        appointmentDate,
+      },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+    res.json({ ok: true });
+  } catch (e: any) {
+    console.error('POST /api/settings:', e);
+    res.status(500).json({ error: e.message || 'Failed to save settings' });
+  }
+});
+
+app.delete('/api/settings', verifyToken, async (req, res) => {
+  try {
+    if (!mongoReady) {
+      return res.status(503).json({ error: 'Database unavailable. Set MONGODB_URI.' });
+    }
+    const uid = (req as any).user.uid;
+    await User.deleteOne({ uid });
+    res.json({ ok: true });
+  } catch (e: any) {
+    console.error('DELETE /api/settings:', e);
+    res.status(500).json({ error: e.message || 'Failed to clear settings' });
+  }
+});
+
+app.get('/api/ta-bills/history', verifyToken, async (req, res) => {
+  try {
+    if (!mongoReady) {
+      return res.json([]);
+    }
+    const uid = (req as any).user.uid;
+    const rows = await TABillHistory.find({ userId: uid }).sort({ generatedDate: -1 }).lean();
+    const out = rows.map((r) => {
+      const snap = (r as { snapshot?: { profile?: unknown; travelData?: { ta_bill?: unknown } } }).snapshot;
+      const canRedownload = Boolean(
+        snap?.profile &&
+          snap?.travelData &&
+          typeof snap.travelData === 'object' &&
+          Array.isArray((snap.travelData as { ta_bill?: unknown }).ta_bill)
+      );
+      return {
+        id: String(r._id),
+        userId: r.userId,
+        employeeName: r.employeeName,
+        designation: r.designation,
+        department: r.department,
+        pfNo: r.pfNo,
+        monthYear: r.monthYear,
+        generatedDate: r.generatedDate ? new Date(r.generatedDate).toISOString() : '',
+        totalAmount: r.totalAmount,
+        taAmount: r.taAmount,
+        contingencyAmount: r.contingencyAmount,
+        journeyCount: r.journeyCount,
+        contingencyCount: r.contingencyCount,
+        canRedownload,
+      };
+    });
+    res.json(out);
+  } catch (e: any) {
+    console.error('GET /api/ta-bills/history:', e);
+    res.status(500).json({ error: e.message || 'Failed to load history' });
+  }
+});
+
+// Re-download TA Excel/PDF from a saved history snapshot (same user only).
+app.get('/api/ta-bills/history/:id/file', verifyToken, async (req, res) => {
+  try {
+    if (!mongoReady) {
+      return res.status(503).json({ error: 'Database unavailable.' });
+    }
+    const uid = (req as any).user.uid;
+    const { id } = req.params;
+    const format = req.query.format === 'pdf' ? 'pdf' : 'xlsx';
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ error: 'Invalid bill id' });
+    }
+    const doc = await TABillHistory.findOne({ _id: id, userId: uid }).lean();
+    if (!doc) {
+      return res.status(404).json({ error: 'Bill not found' });
+    }
+    const snap = (doc as { snapshot?: { profile?: ProfilePayload; travelData?: { ta_bill?: TABillRow[]; contingency_bill?: ContingencyRow[] } } })
+      .snapshot;
+    if (!snap?.profile || !snap?.travelData || !Array.isArray(snap.travelData.ta_bill)) {
+      return res.status(410).json({
+        error:
+          'This bill has no saved copy for re-download (older records). Generate a new bill to save a full snapshot.',
+      });
+    }
+    const profile = snap.profile;
+    const taRows = (snap.travelData.ta_bill || []) as TABillRow[];
+    const contingencyRows = (snap.travelData.contingency_bill || []) as ContingencyRow[];
+    const totalTaAmount = taRows.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+    const totalContingencyAmount = contingencyRows.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+
+    const safeName = (profile.employeeName || 'TA_Bill').replace(/\s+/g, '_');
+
+    if (format === 'pdf') {
+      const pdf = await buildPdfBuffer({ profile, taRows, contingencyRows, totalTaAmount, totalContingencyAmount });
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="TA_Bill_${safeName}.pdf"`);
+      return res.send(pdf);
+    }
+
+    const xlsxBuffer = await buildExcelBuffer({
+      profile,
+      taRows,
+      contingencyRows,
+      totalTaAmount,
+      totalContingencyAmount,
+    });
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="TA_Bill_${safeName}.xlsx"`);
+    return res.send(Buffer.from(xlsxBuffer));
+  } catch (e: any) {
+    console.error('GET /api/ta-bills/history/:id/file:', e);
+    res.status(500).json({ error: e.message || 'Failed to build file' });
+  }
+});
+
+app.post('/api/generate-ta', verifyToken, upload.fields([
+  { name: 'template', maxCount: 1 },
+  { name: 'documents', maxCount: 10 }
+]), async (req, res) => {
+  try {
+    const apiKey = process.env.GEMINI_API_KEY || process.env.API_KEY;
+    if (!apiKey) {
+      throw new Error("API key is missing. Please ensure GEMINI_API_KEY or API_KEY is set in the environment.");
+    }
+    const ai = new GoogleGenAI({ apiKey });
+    const user = (req as any).user;
+    const files = req.files as { [fieldname: string]: Express.Multer.File[] };
+    const templateFile = files['template']?.[0];
+    const documentFiles = files['documents'] || [];
+    
+    const {
+      employeeName,
+      basicPay,
+      payLevel,
+      designation,
+      department,
+      appointmentDate,
+      pfNo,
+      ticketNo,
+      passNo,
+      headquarter,
+      monthYear,
+      manualDetails,
+    } = req.body;
+
+    const parts: any[] = [];
+    
+    parts.push({
+      text: `Manual Journey Details:\n${manualDetails}\n\nExtract the travel details from the above text and any attached documents.`
+    });
+
+    for (const doc of documentFiles) {
+      parts.push({
+        inlineData: {
+          mimeType: doc.mimetype,
+          data: doc.buffer.toString('base64')
+        }
+      });
+    }
+
+    const responseSchema = {
+      type: Type.OBJECT,
+      properties: {
+        ta_bill: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              date: { type: Type.STRING, description: "DD/MM/YYYY" },
+              trainNo: { type: Type.STRING },
+              departureTime: { type: Type.STRING, description: "HH:MM" },
+              arrivalTime: { type: Type.STRING, description: "HH:MM" },
+              from: { type: Type.STRING },
+              to: { type: Type.STRING },
+              absenceHours: { type: Type.NUMBER, description: "Total absence hours (numeric)" },
+              baseRate: { type: Type.NUMBER, description: "Applicable base DA rate for the day (numeric)" },
+              taPercentage: { type: Type.STRING },
+              amount: { type: Type.NUMBER },
+              objectOfJourney: { type: Type.STRING, description: "Extract the official reason for this travel from documents or text." },
+            },
+            required: ["date", "trainNo", "departureTime", "arrivalTime", "from", "to", "absenceHours", "baseRate", "taPercentage", "amount", "objectOfJourney"]
+          }
+        },
+        contingency_bill: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              date: { type: Type.STRING, description: "DD/MM/YYYY" },
+              particulars: { type: Type.STRING },
+              km: { type: Type.STRING },
+              rate: { type: Type.STRING },
+              amount: { type: Type.NUMBER }
+            },
+            required: ["date", "particulars", "amount"]
+          }
+        }
+      },
+      required: ["ta_bill", "contingency_bill"]
+    };
+
+    const systemPrompt = buildTaSystemPrompt({ employeeName, basicPay, payLevel, designation });
+
+    const preferredModel = process.env.GEMINI_MODEL || 'models/gemini-2.5-flash';
+    const fallbackModel = process.env.GEMINI_MODEL_FALLBACK || 'models/gemini-2.5-pro';
+
+    const generate = (model: string) =>
+      ai.models.generateContent({
+        model,
+        contents: { parts },
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: responseSchema,
+          systemInstruction: systemPrompt,
+        },
+      });
+
+    let response;
+    try {
+      response = await generate(preferredModel);
+    } catch (e: any) {
+      const status = e?.status || e?.response?.status;
+      const message = String(e?.message || '');
+      const isModelNotFound = status === 404 || message.includes('not found') || message.includes('NOT_FOUND');
+      if (!isModelNotFound || fallbackModel === preferredModel) throw e;
+      response = await generate(fallbackModel);
+    }
+
+    const jsonString = response.text;
+    if (!jsonString) {
+      throw new Error("Failed to generate JSON from AI.");
+    }
+
+    const travelData = JSON.parse(jsonString);
+
+    const toNumber = (v: any) => {
+      const n = typeof v === 'number' ? v : parseFloat(String(v ?? '').replace(/,/g, ''));
+      return Number.isFinite(n) ? n : 0;
+    };
+
+    // Strict numeric normalization to ensure Excel formulas (SUM) work reliably.
+    if (Array.isArray(travelData.ta_bill)) {
+      travelData.ta_bill = travelData.ta_bill.map((r: any) => ({
+        ...r,
+        amount: toNumber(r?.amount),
+        baseRate: toNumber(r?.baseRate),
+        absenceHours: toNumber(r?.absenceHours),
+      }));
+    }
+    if (Array.isArray(travelData.contingency_bill)) {
+      travelData.contingency_bill = travelData.contingency_bill.map((r: any) => ({
+        ...r,
+        amount: toNumber(r?.amount),
+      }));
+    }
+
+    let totalTaAmount = 0;
+    for (const data of travelData.ta_bill || []) {
+      totalTaAmount += Number(data.amount) || 0;
+    }
+
+    let totalContingencyAmount = 0;
+    for (const data of travelData.contingency_bill || []) {
+      totalContingencyAmount += Number(data.amount) || 0;
+    }
+
+    const totalAmount = totalTaAmount + totalContingencyAmount;
+
+    const taRows = (travelData.ta_bill || []) as TABillRow[];
+    const contingencyRows = (travelData.contingency_bill || []) as ContingencyRow[];
+    const profile: ProfilePayload = {
+      employeeName,
+      basicPay,
+      payLevel,
+      designation,
+      department,
+      appointmentDate,
+      pfNo,
+      ticketNo,
+      passNo,
+      headquarter,
+      monthYear,
+    };
+
+    if (mongoReady) {
+      try {
+        await TABillHistory.create({
+          userId: user.uid,
+          employeeName,
+          designation,
+          department,
+          pfNo,
+          monthYear,
+          generatedDate: new Date(),
+          totalAmount,
+          taAmount: totalTaAmount,
+          contingencyAmount: totalContingencyAmount,
+          journeyCount: (travelData.ta_bill || []).length,
+          contingencyCount: (travelData.contingency_bill || []).length,
+          snapshot: snapshotForHistory(profile, travelData),
+        });
+        console.log('Saved TA bill summary to MongoDB.');
+      } catch (mongoErr) {
+        console.error('Failed to save TA bill history:', mongoErr);
+      }
+    }
+
+    const buffer = await buildExcelBuffer({
+      profile,
+      taRows,
+      contingencyRows,
+      totalTaAmount,
+      totalContingencyAmount,
+    });
+
+    res.setHeader('Content-Disposition', `attachment; filename="TA_Bill_${(employeeName || 'Generated').replace(/\s+/g, '_')}.xlsx"`);
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.send(Buffer.from(buffer));
+
+  } catch (error: any) {
+    console.error("Error generating TA:", error);
+    res.status(500).json({ error: error.message || "An error occurred during processing." });
+  }
+});
+
+// Preview endpoint: returns structured JSON for UI review/edit (no file download)
+app.post('/api/generate-ta/preview', verifyToken, upload.fields([
+  { name: 'documents', maxCount: 10 }
+]), async (req, res) => {
+  try {
+    const apiKey = process.env.GEMINI_API_KEY || process.env.API_KEY;
+    if (!apiKey) throw new Error("API key is missing. Please ensure GEMINI_API_KEY or API_KEY is set in the environment.");
+    const ai = new GoogleGenAI({ apiKey });
+
+    const files = req.files as { [fieldname: string]: Express.Multer.File[] };
+    const documentFiles = files['documents'] || [];
+
+    const profile: ProfilePayload = {
+      employeeName: req.body.employeeName,
+      basicPay: req.body.basicPay,
+      payLevel: req.body.payLevel,
+      designation: req.body.designation,
+      department: req.body.department,
+      appointmentDate: req.body.appointmentDate,
+      pfNo: req.body.pfNo,
+      ticketNo: req.body.ticketNo,
+      passNo: String(req.body.passNo ?? ''),
+      headquarter: req.body.headquarter,
+      monthYear: req.body.monthYear,
+    };
+
+    const manualDetails = req.body.manualDetails;
+
+    const parts: any[] = [];
+    parts.push({
+      text: `Manual Journey Details:\n${manualDetails}\n\nExtract the travel details from the above text and any attached documents.`
+    });
+    for (const doc of documentFiles) {
+      parts.push({
+        inlineData: { mimeType: doc.mimetype, data: doc.buffer.toString('base64') }
+      });
+    }
+
+    // Reuse the same schema as main endpoint (already strict numeric normalization happens after parse)
+    const responseSchema = {
+      type: Type.OBJECT,
+      properties: {
+        ta_bill: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              date: { type: Type.STRING, description: "DD/MM/YYYY" },
+              trainNo: { type: Type.STRING },
+              departureTime: { type: Type.STRING, description: "HH:MM" },
+              arrivalTime: { type: Type.STRING, description: "HH:MM" },
+              from: { type: Type.STRING },
+              to: { type: Type.STRING },
+              absenceHours: { type: Type.NUMBER },
+              baseRate: { type: Type.NUMBER },
+              taPercentage: { type: Type.STRING },
+              amount: { type: Type.NUMBER },
+              objectOfJourney: { type: Type.STRING, description: "Extract the official reason for this travel from documents or text." },
+            },
+            required: ["date", "trainNo", "departureTime", "arrivalTime", "from", "to", "absenceHours", "baseRate", "taPercentage", "amount", "objectOfJourney"]
+          }
+        },
+        contingency_bill: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              date: { type: Type.STRING, description: "DD/MM/YYYY" },
+              particulars: { type: Type.STRING },
+              km: { type: Type.STRING },
+              rate: { type: Type.STRING },
+              amount: { type: Type.NUMBER }
+            },
+            required: ["date", "particulars", "amount"]
+          }
+        }
+      },
+      required: ["ta_bill", "contingency_bill"]
+    };
+
+    const systemPrompt = buildTaSystemPrompt({
+      employeeName: profile.employeeName,
+      basicPay: profile.basicPay,
+      payLevel: profile.payLevel,
+      designation: profile.designation,
+    });
+
+    const preferredModel = process.env.GEMINI_MODEL || 'models/gemini-2.5-flash';
+    const fallbackModel = process.env.GEMINI_MODEL_FALLBACK || 'models/gemini-2.5-pro';
+    const generate = (model: string) =>
+      ai.models.generateContent({
+        model,
+        contents: { parts },
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema,
+          systemInstruction: systemPrompt,
+        },
+      });
+
+    let response;
+    try {
+      response = await generate(preferredModel);
+    } catch (e: any) {
+      const status = e?.status || e?.response?.status;
+      const message = String(e?.message || '');
+      const isModelNotFound = status === 404 || message.includes('not found') || message.includes('NOT_FOUND');
+      if (!isModelNotFound || fallbackModel === preferredModel) throw e;
+      response = await generate(fallbackModel);
+    }
+
+    const jsonString = response.text;
+    if (!jsonString) throw new Error("Failed to generate JSON from AI.");
+    const travelData = JSON.parse(jsonString);
+
+    const toNumber = (v: any) => {
+      const n = typeof v === 'number' ? v : parseFloat(String(v ?? '').replace(/,/g, ''));
+      return Number.isFinite(n) ? n : 0;
+    };
+    if (Array.isArray(travelData.ta_bill)) {
+      travelData.ta_bill = travelData.ta_bill.map((r: any) => ({
+        ...r,
+        amount: toNumber(r?.amount),
+        baseRate: toNumber(r?.baseRate),
+        absenceHours: toNumber(r?.absenceHours),
+      }));
+    }
+    if (Array.isArray(travelData.contingency_bill)) {
+      travelData.contingency_bill = travelData.contingency_bill.map((r: any) => ({
+        ...r,
+        amount: toNumber(r?.amount),
+      }));
+    }
+
+    let totalTaAmount = 0;
+    for (const d of travelData.ta_bill || []) totalTaAmount += Number(d.amount) || 0;
+    let totalContingencyAmount = 0;
+    for (const d of travelData.contingency_bill || []) totalContingencyAmount += Number(d.amount) || 0;
+
+    res.json({
+      profile,
+      travelData,
+      totals: {
+        taAmount: totalTaAmount,
+        contingencyAmount: totalContingencyAmount,
+        totalAmount: totalTaAmount + totalContingencyAmount,
+        amountInWords: numberToWords(totalTaAmount),
+      },
+    });
+  } catch (error: any) {
+    console.error("Error generating TA preview:", error);
+    res.status(500).json({ error: error.message || "An error occurred during processing." });
+  }
+});
+
+// Render endpoint: accepts edited JSON and returns Excel or PDF
+app.post('/api/generate-ta/render', verifyToken, express.json({ limit: '2mb' }), async (req, res) => {
+  try {
+    const { profile, travelData, format } = req.body || {};
+    const taRows = (travelData?.ta_bill || []) as TABillRow[];
+    const contingencyRows = (travelData?.contingency_bill || []) as ContingencyRow[];
+
+    const totalTaAmount = taRows.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+    const totalContingencyAmount = contingencyRows.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+
+    const recordRenderHistory = async () => {
+      if (!mongoReady) return;
+      try {
+        const uid = (req as any).user.uid;
+        const prof = (profile || {}) as ProfilePayload;
+        await TABillHistory.create({
+          userId: uid,
+          employeeName: prof.employeeName,
+          designation: prof.designation,
+          department: prof.department,
+          pfNo: prof.pfNo,
+          monthYear: prof.monthYear,
+          generatedDate: new Date(),
+          totalAmount: totalTaAmount + totalContingencyAmount,
+          taAmount: totalTaAmount,
+          contingencyAmount: totalContingencyAmount,
+          journeyCount: taRows.length,
+          contingencyCount: contingencyRows.length,
+          snapshot: snapshotForHistory(prof, travelData || { ta_bill: [], contingency_bill: [] }),
+        });
+      } catch (e) {
+        console.error('Failed to save TA bill history (render):', e);
+      }
+    };
+
+    if (format === 'pdf') {
+      const pdf = await buildPdfBuffer({ profile, taRows, contingencyRows, totalTaAmount, totalContingencyAmount });
+      await recordRenderHistory();
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', 'attachment; filename="TA_Bill.pdf"');
+      return res.send(pdf);
+    }
+
+    const xlsxBuffer = await buildExcelBuffer({ profile, taRows, contingencyRows, totalTaAmount, totalContingencyAmount });
+    await recordRenderHistory();
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', 'attachment; filename="TA_Bill.xlsx"');
+    return res.send(Buffer.from(xlsxBuffer));
+  } catch (error: any) {
+    console.error("Error rendering TA:", error);
+    res.status(500).json({ error: error.message || "An error occurred during processing." });
+  }
+});
+
+async function startServer() {
+  const findFreePort = async (preferredPort: number) => {
+    // Try preferredPort first, then increment until available.
+    for (let port = preferredPort; port < preferredPort + 100; port++) {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const server = net.createServer();
+          server.unref();
+          server.on('error', reject);
+          server.listen({ port, host: '0.0.0.0' }, () => {
+            server.close(() => resolve());
+          });
+        });
+        return port;
+      } catch (err: any) {
+        if (err?.code === 'EADDRINUSE') continue;
+        // Some environments may throw EPERM for low ports; just try next.
+        continue;
+      }
+    }
+
+    // Fallback: let OS choose an ephemeral free port.
+    return await new Promise<number>((resolve) => {
+      const server = net.createServer();
+      server.unref();
+      server.listen({ port: 0, host: '0.0.0.0' }, () => {
+        const address = server.address();
+        const port = typeof address === 'object' && address ? address.port : preferredPort;
+        server.close(() => resolve(port));
+      });
+    });
+  };
+
+  const port = await findFreePort(PREFERRED_PORT);
+
+  await connectMongo();
+
+  if (process.env.NODE_ENV !== "production") {
+    const preferredHmrPort = Number(process.env.HMR_PORT) || 24679;
+    const hmrPort = await findFreePort(preferredHmrPort);
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: { port: hmrPort } },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.join(process.cwd(), 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(port, "0.0.0.0", () => {
+    console.log(`Server running on http://localhost:${port}`);
+  });
+}
+
+startServer();

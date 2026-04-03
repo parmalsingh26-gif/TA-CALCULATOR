@@ -1,0 +1,16 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Secrets & local overrides (never commit)
+serviceAccountKey.json
+*credentials*.json
+google-services.json
+GoogleService-Info.plist
+firebase-applet-config.json
+*.pem
