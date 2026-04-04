@@ -198,28 +198,28 @@ TA is calculated strictly per CALENDAR DAY (00:00 to 24:00).
 RULE A - MULTIPLE JOURNEYS ON THE SAME DATE:
 If there are multiple journeys/trains on the same calendar date, you MUST aggregate (sum) the total hours away from the Headquarter for that entire day. The MAXIMUM TA for one date is 100%. Do not calculate percentages per train. Calculate the percentage based on the TOTAL hours for that date. Show the journey legs, but only apply the final calculated Amount to the last leg of that date (put 0 for intermediate legs), or combine them logically.
 
-RULE B - MIDNIGHT CROSSING & DASH FORMATTING (CRITICAL):
-If a single continuous journey crosses midnight (24:00), you MUST split the absence into two separate calendar days and format the columns strictly using dashes ("-") for the continuous parts.
+CRITICAL RULE G - ABSOLUTE DASH ('-') FOR MIDNIGHT CROSSING (STRICT OVERRIDE):
+When splitting a continuous overnight journey across two dates, you are STRICTLY FORBIDDEN from using "00:00" or "24:00" for the split times. YOU MUST USE THE EXACT STRING "-".
 
-EXAMPLE SCENARIO: Departure from "BVC" on 03/04/2026 at 23:00, Arrival at "Surat" on 04/04/2026 at 08:00.
+Similarly, DO NOT write the destination station if the train hasn't arrived on that date. DO NOT write the departure station if the train departed on the previous date. YOU MUST USE "-".
 
-HOW YOU MUST OUTPUT THIS IN JSON:
-- Row 1 (03/04/2026):
-  * departureTime: "23:00"
-  * from: "BVC"
-  * arrivalTime: "-"  (Because the train hasn't arrived yet today)
-  * to: "-"
-  * absenceHours: 1 (23:00 to 24:00) -> 30% TA. Use a JSON number, not a string.
+EXACT SCENARIO: Departure from DJL on 24/03 at 21:46, Arrival at Surat on 25/03 at 06:00.
+HOW YOU MUST OUTPUT THIS IN JSON (DO NOT DEVIATE):
+- Row 1 (Date: 24/03):
+  * departureTime: "21:46"
+  * arrivalTime: "-" (NEVER use 00:00 or 24:00)
+  * from: "DJL"
+  * to: "-" (Because Surat is not reached on 24th)
+  * absenceHours: calculate hours from 21:46 to 24:00.
 
-- Row 2 (04/04/2026):
-  * departureTime: "-" (Because the journey continued from yesterday)
-  * from: "-"
-  * arrivalTime: "08:00"
+- Row 2 (Date: 25/03):
+  * departureTime: "-" (NEVER use 00:00)
+  * arrivalTime: "06:00"
+  * from: "-" (Because DJL was left yesterday)
   * to: "Surat"
-  * absenceHours: 8 (00:00 to 08:00) -> 70% TA. Use a JSON number, not a string.
+  * absenceHours: calculate hours from 00:00 to 06:00.
 
-Always apply this exact dash ("-") formatting for any journey that spans across multiple dates. Maintain the multiple trains aggregation rule alongside this.
-NEVER combine hours across different dates.
+If you output "00:00", "24:00", or place the station name on a date where the arrival/departure did not physically occur, your JSON is considered invalid.
 
 RULE C - 8 KM RADIUS LIMIT:
 If the journey or destination is explicitly mentioned in the text/documents to be within a radius of 8 Kms from the Headquarter, Daily Allowance (TA) is NOT admissible. Set the TA percentage and Amount to 0 for that specific journey.
@@ -238,12 +238,6 @@ CRITICAL RULE F - "ABSENCE FROM HQ" DEFINITION (DO NOT CALCULATE TRAIN DURATION)
 - LAST DAY OF TOUR: Absence is from 00:00 until the Arrival Time back at HQ. (e.g., Return HQ at 08:00. Absence for Day 3 = 00:00 to 08:00 = 8 hours -> 70% TA).
 DO NOT SUM TRAIN TRAVEL TIMES. Calculate the absence from the moment they step out of HQ until they return (split by midnight).
 
-CRITICAL RULE G - ABSOLUTE DASH ('-') FOR MIDNIGHT CROSSING:
-When splitting a journey at midnight, YOU ARE FORBIDDEN from using "24:00" or "00:00" in the arrivalTime, departureTime, from, or to fields. YOU MUST USE EXACTLY "-".
-- If journey continues to next day: Set arrivalTime to "-" and to to "-".
-- If journey continues from previous day: Set departureTime to "-" and from to "-".
-Example output format: "departureTime": "-", "from": "-"
-
 amount per row = (Base Rate) × (0.30 or 0.70 or 1.00 per that calendar day's tier for that row), rounded reasonably to rupees (2 decimals in JSON numbers). For RULE A same-day legs, amount is 0 on intermediate legs; only the last leg of that date carries the full day's TA amount.
 
 3. OBJECT OF JOURNEY (OFFICIAL PURPOSE) – DOCUMENT-BASED:
@@ -258,11 +252,11 @@ If km missing but money claimed, sanity-check against these rates.
 
 WORKFLOW:
 1. Parse manual journey text and any attached documents.
-2. Build a chronological journey log; split midnight-crossing journeys into separate calendar days with "-" dash formatting per RULE B and G (never "24:00" or "00:00" in those four fields); aggregate all same-date legs into one daily total absence before choosing 30%/70%/100% per RULE A.
+2. Build a chronological journey log; split midnight-crossing journeys into separate calendar days with "-" dash formatting per CRITICAL RULE G (never "24:00" or "00:00" in those four fields); aggregate all same-date legs into one daily total absence before choosing 30%/70%/100% per RULE A.
 3. For each calendar day in scope, compute absenceHours from HQ absence per RULE F (not train block-to-block time), then baseRate, taPercentage, and amount for ta_bill (respecting intermediate-leg amount 0 when showing multiple legs on one date).
 4. For each ta_bill row, also determine objectOfJourney from the documents/text as described above.
 5. Build contingency_bill rows where local travel exists.
-6. Each ta_bill row MUST include: date, trainNo, departureTime, arrivalTime, from, to, absenceHours (number), baseRate (number), taPercentage, amount (number), objectOfJourney (string). departureTime, arrivalTime, from, and to may be the string "-" where RULE B and G require it; never use "24:00" or "00:00" as placeholders—use "-" only.
+6. Each ta_bill row MUST include: date, trainNo, departureTime, arrivalTime, from, to, absenceHours (number), baseRate (number), taPercentage, amount (number), objectOfJourney (string). departureTime, arrivalTime, from, and to may be the string "-" where CRITICAL RULE G requires it; never use "24:00" or "00:00" as placeholders—use "-" only.
 
 OUTPUT FORMAT:
 Return ONLY valid JSON with keys "ta_bill" and "contingency_bill" matching the schema. No markdown, no extra text.
@@ -888,6 +882,76 @@ const verifyToken = async (req: express.Request, res: express.Response, next: ex
   }
 };
 
+/** Public web Firebase keys for static pages (e.g. admin.html) — same vars as Vite client build. */
+app.get('/api/public/firebase-config', (_req, res) => {
+  res.json({
+    apiKey: process.env.VITE_FIREBASE_API_KEY || '',
+    authDomain: process.env.VITE_FIREBASE_AUTH_DOMAIN || '',
+    projectId: process.env.VITE_FIREBASE_PROJECT_ID || '',
+    appId: process.env.VITE_FIREBASE_APP_ID || '',
+    storageBucket: process.env.VITE_FIREBASE_STORAGE_BUCKET || '',
+    messagingSenderId: process.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
+    measurementId: process.env.VITE_FIREBASE_MEASUREMENT_ID || '',
+  });
+});
+
+/** For React shell: show Admin link only when ID token email matches ADMIN_EMAIL (always verifies token; ignores DISABLE_AUTH). */
+app.get('/api/me/is-admin', async (req, res) => {
+  const configured = (process.env.ADMIN_EMAIL ?? '').trim().toLowerCase();
+  if (!configured) {
+    return res.json({ isAdmin: false });
+  }
+  const authHeader = req.headers.authorization;
+  if (!authHeader?.startsWith('Bearer ')) {
+    return res.json({ isAdmin: false });
+  }
+  try {
+    const token = authHeader.slice(7);
+    const decoded = await admin.auth().verifyIdToken(token);
+    const email = (decoded.email ?? '').trim().toLowerCase();
+    return res.json({ isAdmin: email === configured });
+  } catch {
+    return res.json({ isAdmin: false });
+  }
+});
+
+const ADMIN_DENIED = 'Access Denied: Admin privileges required.';
+
+/** Admin stats — Firebase ID token + email must match ADMIN_EMAIL; optional x-user-email must match token email. */
+const requireAdminFirebaseEmail = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
+  const configured = (process.env.ADMIN_EMAIL ?? '').trim().toLowerCase();
+  if (!configured) {
+    console.warn('ADMIN_EMAIL is not set; /api/admin/stats is disabled.');
+    return res.status(503).json({ error: 'Admin access is not configured (set ADMIN_EMAIL).' });
+  }
+
+  const authHeader = req.headers.authorization;
+  if (!authHeader?.startsWith('Bearer ')) {
+    return res.status(403).json({ error: ADMIN_DENIED });
+  }
+
+  try {
+    const token = authHeader.slice(7);
+    const decoded = await admin.auth().verifyIdToken(token);
+    const tokenEmail = (decoded.email ?? '').trim().toLowerCase();
+    const headerEmail = (req.get('x-user-email') ?? '').trim().toLowerCase();
+
+    if (!tokenEmail) {
+      return res.status(403).json({ error: ADMIN_DENIED });
+    }
+    if (headerEmail && headerEmail !== tokenEmail) {
+      return res.status(403).json({ error: ADMIN_DENIED });
+    }
+    if (tokenEmail !== configured) {
+      return res.status(403).json({ error: ADMIN_DENIED });
+    }
+    (req as any).adminUser = decoded;
+    next();
+  } catch {
+    return res.status(401).json({ error: 'Unauthorized: invalid or expired session' });
+  }
+};
+
 app.get('/api/settings', verifyToken, async (req, res) => {
   try {
     if (!mongoReady) {
@@ -999,6 +1063,70 @@ app.get('/api/ta-bills/history', verifyToken, async (req, res) => {
   } catch (e: any) {
     console.error('GET /api/ta-bills/history:', e);
     res.status(500).json({ error: e.message || 'Failed to load history' });
+  }
+});
+
+/** One Firebase Auth UID = one real account. Google count = users who use Google Sign-In (not email/password-only). */
+async function countFirebaseAuthBreakdown(): Promise<{
+  totalFirebaseAccounts: number;
+  googleSignInAccounts: number;
+}> {
+  let totalFirebaseAccounts = 0;
+  let googleSignInAccounts = 0;
+  let pageToken: string | undefined;
+  for (;;) {
+    const result = await admin.auth().listUsers(1000, pageToken);
+    for (const u of result.users) {
+      totalFirebaseAccounts++;
+      if (u.providerData.some((p) => p.providerId === 'google.com')) {
+        googleSignInAccounts++;
+      }
+    }
+    pageToken = result.pageToken;
+    if (!pageToken) break;
+  }
+  return { totalFirebaseAccounts, googleSignInAccounts };
+}
+
+app.get('/api/admin/stats', requireAdminFirebaseEmail, async (_req, res) => {
+  try {
+    if (!mongoReady) {
+      return res.status(503).json({ error: 'Database unavailable. Set MONGODB_URI.' });
+    }
+    const [totalUsers, totalBills, usersRaw, billAgg, firebaseBreakdown] = await Promise.all([
+      User.countDocuments(),
+      TABillHistory.countDocuments(),
+      User.find()
+        .select('employeeName designation department headquarter createdAt uid')
+        .sort({ createdAt: -1 })
+        .lean(),
+      TABillHistory.aggregate<{ _id: string; count: number }>([
+        { $group: { _id: '$userId', count: { $sum: 1 } } },
+      ]),
+      countFirebaseAuthBreakdown(),
+    ]);
+
+    const billsByUserId = Object.fromEntries(billAgg.map((b) => [b._id, b.count]));
+
+    const usersList = usersRaw.map((u) => ({
+      employeeName: u.employeeName ?? '',
+      designation: u.designation ?? '',
+      department: u.department ?? '',
+      headquarter: u.headquarter ?? '',
+      createdAt: u.createdAt ? new Date(u.createdAt).toISOString() : '',
+      billCount: billsByUserId[u.uid] ?? 0,
+    }));
+
+    res.json({
+      totalUsers,
+      totalBills,
+      totalFirebaseAccounts: firebaseBreakdown.totalFirebaseAccounts,
+      googleSignInAccounts: firebaseBreakdown.googleSignInAccounts,
+      usersList,
+    });
+  } catch (e: any) {
+    console.error('GET /api/admin/stats:', e);
+    res.status(500).json({ error: e.message || 'Failed to load admin stats' });
   }
 });
 
