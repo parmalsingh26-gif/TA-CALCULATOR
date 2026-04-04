@@ -9,6 +9,7 @@ coverage/
 
 # Secrets & local overrides (never commit)
 serviceAccountKey.json
+FIREBASE_SERVICE_ACCOUNT_JSON
 *credentials*.json
 google-services.json
 GoogleService-Info.plist

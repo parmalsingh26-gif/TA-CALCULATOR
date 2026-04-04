@@ -1,26 +1,56 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Upload, FileText, Send, FileSpreadsheet, Settings, LogOut, ChevronRight, ChevronLeft, CheckCircle2, Clock, Shield } from 'lucide-react';
+import {
+  Upload,
+  FileText,
+  Send,
+  FileSpreadsheet,
+  Settings,
+  LogOut,
+  ChevronRight,
+  ChevronLeft,
+  CheckCircle2,
+  Clock,
+  Shield,
+  PenLine,
+} from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { auth } from '../firebase';
-import { signOut } from 'firebase/auth';
+import { signOut, onAuthStateChanged } from 'firebase/auth';
 import { toast } from 'sonner';
+import { SignedInBadge } from './SignedInBadge';
+
+/** Layered shadows for a crisp “raised / dimensional” look on the architect line (light header). */
+const architectNameDepthStyle: React.CSSProperties = {
+  fontFamily: "'Cormorant Garamond', Georgia, 'Times New Roman', serif",
+  color: '#0c1222',
+  textShadow: [
+    '0 1px 0 rgba(255,255,255,1)',
+    '0 -1px 0 rgba(148,163,184,0.25)',
+    '0 1px 2px rgba(15,23,42,0.14)',
+    '0 2px 4px rgba(15,23,42,0.1)',
+    '0 4px 10px rgba(15,23,42,0.06)',
+    '0 0 18px rgba(37,99,235,0.1)',
+  ].join(', '),
+};
+
+const emptyDashboardForm = {
+  employeeName: '',
+  basicPay: '',
+  payLevel: '',
+  designation: '',
+  department: '',
+  appointmentDate: '',
+  pfNo: '',
+  ticketNo: '',
+  passNo: '',
+  headquarter: '',
+  monthYear: '',
+  manualDetails: '',
+};
 
 export default function Dashboard() {
   const [step, setStep] = useState(1);
-  const [formData, setFormData] = useState({
-    employeeName: '',
-    basicPay: '',
-    payLevel: '',
-    designation: '',
-    department: '',
-    appointmentDate: '',
-    pfNo: '',
-    ticketNo: '',
-    passNo: '',
-    headquarter: '',
-    monthYear: '',
-    manualDetails: ''
-  });
+  const [formData, setFormData] = useState(emptyDashboardForm);
 
   const [templateFile, setTemplateFile] = useState<File | null>(null);
   const [documentFiles, setDocumentFiles] = useState<File[]>([]);
@@ -38,44 +68,44 @@ export default function Dashboard() {
   const navigate = useNavigate();
 
   useEffect(() => {
-    const fetchProfile = async () => {
-      if (!auth.currentUser) return;
+    let cancelled = false;
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      if (!user) {
+        setShowAdminLink(false);
+        setLoadingProfile(false);
+        return;
+      }
+      setLoadingProfile(true);
+      setShowAdminLink(false);
       try {
-        const token = await auth.currentUser.getIdToken();
-        const res = await fetch('/api/settings', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (!res.ok) throw new Error('Failed to load settings');
-        const data = await res.json();
-        if (data && typeof data === 'object') {
-          setFormData((prev) => ({ ...prev, ...data }));
+        const token = await user.getIdToken();
+        const [settingsRes, adminRes] = await Promise.all([
+          fetch('/api/settings', { headers: { Authorization: `Bearer ${token}` } }),
+          fetch('/api/me/is-admin', { headers: { Authorization: `Bearer ${token}` } }),
+        ]);
+        if (settingsRes.ok) {
+          const data = await settingsRes.json();
+          if (data && typeof data === 'object' && !cancelled) {
+            setFormData({ ...emptyDashboardForm, ...data });
+          }
+        } else if (!cancelled) {
+          toast.error('Failed to load profile data');
+        }
+        if (adminRes.ok && !cancelled) {
+          const ad = await adminRes.json();
+          setShowAdminLink(Boolean(ad.isAdmin));
         }
       } catch (error) {
         console.error('Error fetching profile:', error);
-        toast.error('Failed to load profile data');
+        if (!cancelled) toast.error('Failed to load profile data');
       } finally {
-        setLoadingProfile(false);
+        if (!cancelled) setLoadingProfile(false);
       }
+    });
+    return () => {
+      cancelled = true;
+      unsub();
     };
-    fetchProfile();
-  }, []);
-
-  useEffect(() => {
-    const checkAdmin = async () => {
-      if (!auth.currentUser) return;
-      try {
-        const token = await auth.currentUser.getIdToken();
-        const res = await fetch('/api/me/is-admin', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (!res.ok) return;
-        const data = await res.json();
-        setShowAdminLink(Boolean(data.isAdmin));
-      } catch {
-        /* ignore */
-      }
-    };
-    checkAdmin();
   }, []);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
@@ -241,18 +271,33 @@ export default function Dashboard() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 font-sans pb-12">
-      <header className="bg-white border-b border-slate-200 sticky top-0 z-10 shadow-sm">
-        <div className="max-w-5xl mx-auto px-4 h-16 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <div className="bg-blue-600 p-2 rounded-lg text-white shadow-md">
+      <header className="sticky top-0 z-10 border-b border-slate-200 bg-gradient-to-b from-white via-white to-slate-50/90 shadow-sm">
+        <div className="mx-auto flex min-h-16 max-w-5xl items-center justify-between gap-3 px-4 py-2 sm:py-2.5">
+          <div className="flex min-w-0 items-start gap-3 sm:items-center">
+            <div className="mt-0.5 shrink-0 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-700 p-2 text-white shadow-md shadow-blue-600/25 ring-1 ring-blue-500/30 sm:mt-0">
               <FileSpreadsheet size={24} />
             </div>
-            <div>
-              <h1 className="text-xl font-bold tracking-tight text-slate-800">TA Bill Automator</h1>
-              <p className="text-xs text-slate-500 font-medium">AI-Powered Travel Allowance Generator</p>
+            <div className="min-w-0">
+              <h1 className="text-lg font-bold tracking-tight text-slate-800 sm:text-xl">TA Bill Automator</h1>
+              <p className="text-xs font-medium text-slate-500">AI-Powered Travel Allowance Generator</p>
+              <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 sm:mt-1 sm:gap-x-3">
+                <div className="flex items-center gap-1.5 rounded-md border border-amber-200/80 bg-gradient-to-br from-amber-50/90 via-white to-amber-50/50 px-2 py-0.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.9),0_1px_2px_rgba(180,83,9,0.08)]">
+                  <PenLine className="h-3 w-3 shrink-0 text-amber-700/85" strokeWidth={2.25} aria-hidden />
+                  <span className="text-[8px] font-bold uppercase tracking-[0.22em] text-amber-900/75 sm:text-[9px] sm:tracking-[0.28em]">
+                    System architect
+                  </span>
+                </div>
+                <span
+                  className="text-[11px] font-semibold tracking-[0.1em] sm:text-xs sm:tracking-[0.14em]"
+                  style={architectNameDepthStyle}
+                >
+                  PARMAL SINGH GURJAR
+                </span>
+              </div>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 sm:gap-3">
+            <SignedInBadge />
             {showAdminLink && (
               <a
                 href="/admin.html"

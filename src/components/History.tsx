@@ -1,7 +1,9 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { auth } from '../firebase';
+import { onAuthStateChanged } from 'firebase/auth';
 import { ArrowLeft, Clock, FileText, IndianRupee, Calendar, Download, Search, Filter, ChevronDown, Printer, FileSpreadsheet } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
+import { SignedInBadge } from './SignedInBadge';
 import { toast } from 'sonner';
 import ExcelJS from 'exceljs';
 
@@ -61,24 +63,33 @@ export default function History() {
   }, []);
 
   useEffect(() => {
-    const fetchHistory = async () => {
-      if (!auth.currentUser) return;
+    let cancelled = false;
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      if (!user) {
+        setBills([]);
+        setLoading(false);
+        return;
+      }
+      setLoading(true);
       try {
-        const token = await auth.currentUser.getIdToken();
+        const token = await user.getIdToken();
         const res = await fetch('/api/ta-bills/history', {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (!res.ok) throw new Error('Failed to load history');
         const fetchedBills = await res.json();
-        setBills(Array.isArray(fetchedBills) ? fetchedBills : []);
+        if (!cancelled) setBills(Array.isArray(fetchedBills) ? fetchedBills : []);
       } catch (error) {
         console.error('Error fetching history:', error);
-        toast.error('Failed to load bill history');
+        if (!cancelled) toast.error('Failed to load bill history');
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
+    });
+    return () => {
+      cancelled = true;
+      unsub();
     };
-    fetchHistory();
   }, []);
 
   const filteredBills = useMemo(() => {
@@ -275,12 +286,13 @@ export default function History() {
     <div className="min-h-screen bg-slate-50 text-slate-900 font-sans pb-12">
       <header className="bg-white border-b border-slate-200 sticky top-0 z-10 shadow-sm">
         <div className="max-w-4xl mx-auto px-4 h-16 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <button onClick={() => navigate('/')} className="p-2 hover:bg-slate-100 rounded-lg text-slate-600 transition-colors">
+          <div className="flex items-center gap-3 min-w-0">
+            <button onClick={() => navigate('/')} className="p-2 hover:bg-slate-100 rounded-lg text-slate-600 transition-colors shrink-0">
               <ArrowLeft size={20} />
             </button>
-            <h1 className="text-xl font-bold tracking-tight text-slate-800">Bill History</h1>
+            <h1 className="text-xl font-bold tracking-tight text-slate-800 truncate">Bill History</h1>
           </div>
+          <SignedInBadge />
         </div>
       </header>
 

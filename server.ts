@@ -815,13 +815,21 @@ try {
   }
 
   const saFromEnv = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
+  const saFileAlt = path.join(process.cwd(), 'FIREBASE_SERVICE_ACCOUNT_JSON');
   if (saFromEnv) {
     const serviceAccount = JSON.parse(saFromEnv) as Record<string, string>;
     admin.initializeApp({
       credential: admin.credential.cert(serviceAccount as admin.ServiceAccount),
       projectId: projectId || serviceAccount.project_id,
     });
-    console.log('Firebase Admin: credential from FIREBASE_SERVICE_ACCOUNT_JSON');
+    console.log('Firebase Admin: credential from FIREBASE_SERVICE_ACCOUNT_JSON env');
+  } else if (fs.existsSync(saFileAlt)) {
+    const serviceAccount = JSON.parse(fs.readFileSync(saFileAlt, 'utf8')) as Record<string, string>;
+    admin.initializeApp({
+      credential: admin.credential.cert(serviceAccount as admin.ServiceAccount),
+      projectId: projectId || (serviceAccount.project_id as string),
+    });
+    console.log('Firebase Admin: credential from ./FIREBASE_SERVICE_ACCOUNT_JSON file');
   } else if (process.env.GOOGLE_APPLICATION_CREDENTIALS) {
     const p = process.env.GOOGLE_APPLICATION_CREDENTIALS;
     if (fs.existsSync(p)) {
@@ -857,11 +865,38 @@ app.get('/health', (_req, res) => {
   res.status(200).type('text').send('ok');
 });
 
+/** Read Firebase ID token payload without verifying signature — dev only; never rely on this for security. */
+function decodeFirebaseIdTokenPayloadUnverified(
+  token: string
+): { sub?: string; user_id?: string; email?: string } | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length < 2) return null;
+    let b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64.length % 4;
+    if (pad) b64 += '='.repeat(4 - pad);
+    const json = Buffer.from(b64, 'base64').toString('utf8');
+    return JSON.parse(json) as { sub?: string; user_id?: string; email?: string };
+  } catch {
+    return null;
+  }
+}
+
 // Middleware to verify Firebase ID token
 const verifyToken = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
-  // Local/dev escape hatch when Firebase token verification isn't available (e.g. no DNS/network).
-  // Set DISABLE_AUTH=1 in env to bypass auth checks.
+  // Local/dev: skip signature verification but STILL use each user's real uid from the JWT so MongoDB profiles stay per-account.
+  // (Old behaviour used a single "dev-user" for everyone — wrong when testing multiple logins on one machine.)
   if (process.env.DISABLE_AUTH === '1') {
+    const authHeader = req.headers.authorization;
+    if (authHeader?.startsWith('Bearer ')) {
+      const raw = authHeader.slice(7).trim();
+      const payload = decodeFirebaseIdTokenPayloadUnverified(raw);
+      const uid = payload?.sub || payload?.user_id;
+      if (uid) {
+        (req as any).user = { uid, email: payload?.email };
+        return next();
+      }
+    }
     (req as any).user = { uid: 'dev-user' };
     return next();
   }
@@ -1066,26 +1101,78 @@ app.get('/api/ta-bills/history', verifyToken, async (req, res) => {
   }
 });
 
-/** One Firebase Auth UID = one real account. Google count = users who use Google Sign-In (not email/password-only). */
-async function countFirebaseAuthBreakdown(): Promise<{
-  totalFirebaseAccounts: number;
-  googleSignInAccounts: number;
+function formatAuthProviderIds(providerData: { providerId: string }[]): string {
+  if (!providerData?.length) return '—';
+  return providerData
+    .map((p) => {
+      if (p.providerId === 'google.com') return 'Google';
+      if (p.providerId === 'password') return 'Email/password';
+      if (p.providerId === 'phone') return 'Phone';
+      return p.providerId;
+    })
+    .join(', ');
+}
+
+/** One Firebase Auth UID = one real account. Requires service account. Returns nulls / null list if listing fails. */
+async function fetchFirebaseAuthBreakdown(): Promise<{
+  totalFirebaseAccounts: number | null;
+  googleSignInAccounts: number | null;
+  firebaseUsersList: Array<{
+    uid: string;
+    email: string;
+    displayName: string;
+    providers: string;
+    createdAt: string;
+    lastSignInAt: string;
+    disabled: boolean;
+  }> | null;
 }> {
-  let totalFirebaseAccounts = 0;
-  let googleSignInAccounts = 0;
-  let pageToken: string | undefined;
-  for (;;) {
-    const result = await admin.auth().listUsers(1000, pageToken);
-    for (const u of result.users) {
-      totalFirebaseAccounts++;
-      if (u.providerData.some((p) => p.providerId === 'google.com')) {
-        googleSignInAccounts++;
+  try {
+    const firebaseUsersList: Array<{
+      uid: string;
+      email: string;
+      displayName: string;
+      providers: string;
+      createdAt: string;
+      lastSignInAt: string;
+      disabled: boolean;
+    }> = [];
+    let totalFirebaseAccounts = 0;
+    let googleSignInAccounts = 0;
+    let pageToken: string | undefined;
+    for (;;) {
+      const result = await admin.auth().listUsers(1000, pageToken);
+      for (const u of result.users) {
+        totalFirebaseAccounts++;
+        if (u.providerData.some((p) => p.providerId === 'google.com')) {
+          googleSignInAccounts++;
+        }
+        firebaseUsersList.push({
+          uid: u.uid,
+          email: u.email ?? '',
+          displayName: u.displayName ?? '',
+          providers: formatAuthProviderIds(u.providerData),
+          createdAt: u.metadata.creationTime,
+          lastSignInAt: u.metadata.lastSignInTime || '',
+          disabled: Boolean(u.disabled),
+        });
       }
+      pageToken = result.pageToken;
+      if (!pageToken) break;
     }
-    pageToken = result.pageToken;
-    if (!pageToken) break;
+    firebaseUsersList.sort((a, b) => {
+      const ta = new Date(a.lastSignInAt || a.createdAt).getTime();
+      const tb = new Date(b.lastSignInAt || b.createdAt).getTime();
+      return tb - ta;
+    });
+    return { totalFirebaseAccounts, googleSignInAccounts, firebaseUsersList };
+  } catch (e: any) {
+    console.warn(
+      '[admin/stats] Firebase listUsers unavailable — set FIREBASE_SERVICE_ACCOUNT_JSON or a valid serviceAccountKey.json / GOOGLE_APPLICATION_CREDENTIALS:',
+      e?.message || e
+    );
+    return { totalFirebaseAccounts: null, googleSignInAccounts: null, firebaseUsersList: null };
   }
-  return { totalFirebaseAccounts, googleSignInAccounts };
 }
 
 app.get('/api/admin/stats', requireAdminFirebaseEmail, async (_req, res) => {
@@ -1103,7 +1190,7 @@ app.get('/api/admin/stats', requireAdminFirebaseEmail, async (_req, res) => {
       TABillHistory.aggregate<{ _id: string; count: number }>([
         { $group: { _id: '$userId', count: { $sum: 1 } } },
       ]),
-      countFirebaseAuthBreakdown(),
+      fetchFirebaseAuthBreakdown(),
     ]);
 
     const billsByUserId = Object.fromEntries(billAgg.map((b) => [b._id, b.count]));
@@ -1117,16 +1204,82 @@ app.get('/api/admin/stats', requireAdminFirebaseEmail, async (_req, res) => {
       billCount: billsByUserId[u.uid] ?? 0,
     }));
 
+    const firebaseAuthCountsUnavailable =
+      firebaseBreakdown.totalFirebaseAccounts === null ||
+      firebaseBreakdown.googleSignInAccounts === null;
+
+    const firebaseUsersList =
+      firebaseBreakdown.firebaseUsersList?.map((u) => ({
+        ...u,
+        taBillCount: billsByUserId[u.uid] ?? 0,
+      })) ?? null;
+
     res.json({
       totalUsers,
       totalBills,
       totalFirebaseAccounts: firebaseBreakdown.totalFirebaseAccounts,
       googleSignInAccounts: firebaseBreakdown.googleSignInAccounts,
+      firebaseAuthCountsUnavailable,
+      firebaseUsersList,
       usersList,
     });
   } catch (e: any) {
     console.error('GET /api/admin/stats:', e);
     res.status(500).json({ error: e.message || 'Failed to load admin stats' });
+  }
+});
+
+const adminSelfGuard = (req: express.Request, res: express.Response): boolean => {
+  const target = (req.params.uid ?? '').trim();
+  const adminUid = String((req as any).adminUser?.uid ?? (req as any).adminUser?.sub ?? '');
+  if (!target) {
+    res.status(400).json({ error: 'Missing user id.' });
+    return false;
+  }
+  if (adminUid && target === adminUid) {
+    res.status(400).json({ error: 'You cannot block, enable, or delete your own admin account from this panel.' });
+    return false;
+  }
+  return true;
+};
+
+/** Block sign-in (Firebase disabled). */
+app.post('/api/admin/users/:uid/disable', requireAdminFirebaseEmail, async (req, res) => {
+  if (!adminSelfGuard(req, res)) return;
+  try {
+    await admin.auth().updateUser(req.params.uid, { disabled: true });
+    res.json({ ok: true });
+  } catch (e: any) {
+    console.error('POST /api/admin/users/:uid/disable:', e);
+    res.status(500).json({ error: e.message || 'Failed to block user' });
+  }
+});
+
+/** Allow sign-in again. */
+app.post('/api/admin/users/:uid/enable', requireAdminFirebaseEmail, async (req, res) => {
+  if (!adminSelfGuard(req, res)) return;
+  try {
+    await admin.auth().updateUser(req.params.uid, { disabled: false });
+    res.json({ ok: true });
+  } catch (e: any) {
+    console.error('POST /api/admin/users/:uid/enable:', e);
+    res.status(500).json({ error: e.message || 'Failed to unblock user' });
+  }
+});
+
+/** Remove Firebase account; also deletes MongoDB profile + TA history for that uid. */
+app.delete('/api/admin/users/:uid', requireAdminFirebaseEmail, async (req, res) => {
+  if (!adminSelfGuard(req, res)) return;
+  try {
+    const uid = req.params.uid;
+    await admin.auth().deleteUser(uid);
+    if (mongoReady) {
+      await Promise.all([User.deleteMany({ uid }), TABillHistory.deleteMany({ userId: uid })]);
+    }
+    res.json({ ok: true });
+  } catch (e: any) {
+    console.error('DELETE /api/admin/users/:uid:', e);
+    res.status(500).json({ error: e.message || 'Failed to terminate user' });
   }
 });
 

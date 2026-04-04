@@ -1,8 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import { auth } from '../firebase';
+import { onAuthStateChanged } from 'firebase/auth';
 import { Save, User, ArrowLeft, Trash2, Shield } from 'lucide-react';
 import { toast } from 'sonner';
 import { useNavigate } from 'react-router-dom';
+import { SignedInBadge } from './SignedInBadge';
 
 const emptyForm = {
   employeeName: '',
@@ -26,56 +28,57 @@ export default function Settings() {
   const navigate = useNavigate();
 
   useEffect(() => {
-    const checkAdmin = async () => {
-      if (!auth.currentUser) return;
-      try {
-        const token = await auth.currentUser.getIdToken();
-        const res = await fetch('/api/me/is-admin', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (!res.ok) return;
-        const data = await res.json();
-        setShowAdminLink(Boolean(data.isAdmin));
-      } catch {
-        /* ignore */
+    let cancelled = false;
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      if (!user) {
+        setFormData(emptyForm);
+        setShowAdminLink(false);
+        setLoading(false);
+        return;
       }
-    };
-    checkAdmin();
-  }, []);
-
-  useEffect(() => {
-    const fetchProfile = async () => {
-      if (!auth.currentUser) return;
+      setLoading(true);
+      setShowAdminLink(false);
       try {
-        const token = await auth.currentUser.getIdToken();
-        const res = await fetch('/api/settings', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (!res.ok) throw new Error('Failed to load');
-        const data = await res.json();
-        if (data && typeof data === 'object') {
-          setFormData((prev) => ({
-            ...prev,
-            employeeName: data.employeeName ?? '',
-            basicPay: data.basicPay ?? '',
-            payLevel: data.payLevel ?? '',
-            designation: data.designation ?? '',
-            department: data.department ?? '',
-            pfNo: data.pfNo ?? '',
-            ticketNo: data.ticketNo ?? '',
-            passNo: data.passNo ?? '',
-            headquarter: data.headquarter ?? '',
-            appointmentDate: data.appointmentDate ?? '',
-          }));
+        const token = await user.getIdToken();
+        const [settingsRes, adminRes] = await Promise.all([
+          fetch('/api/settings', { headers: { Authorization: `Bearer ${token}` } }),
+          fetch('/api/me/is-admin', { headers: { Authorization: `Bearer ${token}` } }),
+        ]);
+        if (settingsRes.ok) {
+          const data = await settingsRes.json();
+          if (data && typeof data === 'object' && !cancelled) {
+            setFormData({
+              ...emptyForm,
+              employeeName: data.employeeName ?? '',
+              basicPay: data.basicPay ?? '',
+              payLevel: data.payLevel ?? '',
+              designation: data.designation ?? '',
+              department: data.department ?? '',
+              pfNo: data.pfNo ?? '',
+              ticketNo: data.ticketNo ?? '',
+              passNo: data.passNo ?? '',
+              headquarter: data.headquarter ?? '',
+              appointmentDate: data.appointmentDate ?? '',
+            });
+          }
+        } else if (!cancelled) {
+          toast.error('Failed to load profile');
+        }
+        if (adminRes.ok && !cancelled) {
+          const ad = await adminRes.json();
+          setShowAdminLink(Boolean(ad.isAdmin));
         }
       } catch (error) {
         console.error('Error fetching profile:', error);
-        toast.error('Failed to load profile');
+        if (!cancelled) toast.error('Failed to load profile');
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
+    });
+    return () => {
+      cancelled = true;
+      unsub();
     };
-    fetchProfile();
   }, []);
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -152,7 +155,8 @@ export default function Settings() {
             </button>
             <h1 className="text-xl font-bold tracking-tight text-slate-800">Profile Settings</h1>
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2 sm:gap-3">
+            <SignedInBadge />
             {showAdminLink && (
               <a
                 href="/admin.html"

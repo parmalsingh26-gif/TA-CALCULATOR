@@ -1,0 +1,8 @@
+{
+  "name": "TA Bill App",
+  "short_name": "TA Bill App",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#2563eb"
+}

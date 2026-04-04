@@ -1,5 +1,5 @@
 {
-  "name": "TA & Contingency Bill Automator",
-  "description": "Automate Travelling Allowance (TA) and Contingency Bills for government/railway employees using AI.",
+  "name": "Official TA Bill Generator",
+  "description": "Official TA Bill Generator — automate Travelling Allowance (TA) and Contingency Bills for government/railway employees using AI.",
   "requestFramePermissions": []
 }
