@@ -283,20 +283,6 @@ export default function Auth() {
                 Continue with Google
               </button>
             </div>
-
-            <div className="mt-8 border-t border-slate-100 pt-6 text-center">
-              <div
-                className="mx-auto mb-3 h-px max-w-[180px] bg-gradient-to-r from-transparent via-slate-300/90 to-transparent"
-                aria-hidden
-              />
-              <p className="text-[9px] font-semibold uppercase tracking-[0.26em] text-slate-400">System architect</p>
-              <p
-                className="mt-1 text-sm font-semibold tracking-wide text-slate-700"
-                style={{ fontFamily: "'Cormorant Garamond', Georgia, 'Times New Roman', serif" }}
-              >
-                PARMAL SINGH GURJAR
-              </p>
-            </div>
           </div>
         </div>
       </div>
