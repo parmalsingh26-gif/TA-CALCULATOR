@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Upload, FileText, Send, FileSpreadsheet, Settings, LogOut, ChevronRight, ChevronLeft, CheckCircle2, Clock } from 'lucide-react';
+import { Upload, FileText, Send, FileSpreadsheet, Settings, LogOut, ChevronRight, ChevronLeft, CheckCircle2, Clock, Shield } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { auth } from '../firebase';
 import { signOut } from 'firebase/auth';
@@ -31,6 +31,7 @@ export default function Dashboard() {
   const [loadingMessage, setLoadingMessage] = useState('Processing...');
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewJson, setPreviewJson] = useState<string>('');
+  const [showAdminLink, setShowAdminLink] = useState(false);
 
   const templateInputRef = useRef<HTMLInputElement>(null);
   const documentsInputRef = useRef<HTMLInputElement>(null);
@@ -57,6 +58,24 @@ export default function Dashboard() {
       }
     };
     fetchProfile();
+  }, []);
+
+  useEffect(() => {
+    const checkAdmin = async () => {
+      if (!auth.currentUser) return;
+      try {
+        const token = await auth.currentUser.getIdToken();
+        const res = await fetch('/api/me/is-admin', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        setShowAdminLink(Boolean(data.isAdmin));
+      } catch {
+        /* ignore */
+      }
+    };
+    checkAdmin();
   }, []);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
@@ -234,6 +253,16 @@ export default function Dashboard() {
             </div>
           </div>
           <div className="flex items-center gap-2">
+            {showAdminLink && (
+              <a
+                href="/admin.html"
+                className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-50"
+                title="Admin dashboard"
+              >
+                <Shield size={18} />
+                Admin
+              </a>
+            )}
             <button onClick={() => navigate('/history')} className="p-2 text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors" title="History">
               <Clock size={20} />
             </button>

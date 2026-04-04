@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { auth } from '../firebase';
-import { Save, User, ArrowLeft, Trash2 } from 'lucide-react';
+import { Save, User, ArrowLeft, Trash2, Shield } from 'lucide-react';
 import { toast } from 'sonner';
 import { useNavigate } from 'react-router-dom';
 
@@ -22,7 +22,26 @@ export default function Settings() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [clearing, setClearing] = useState(false);
+  const [showAdminLink, setShowAdminLink] = useState(false);
   const navigate = useNavigate();
+
+  useEffect(() => {
+    const checkAdmin = async () => {
+      if (!auth.currentUser) return;
+      try {
+        const token = await auth.currentUser.getIdToken();
+        const res = await fetch('/api/me/is-admin', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        setShowAdminLink(Boolean(data.isAdmin));
+      } catch {
+        /* ignore */
+      }
+    };
+    checkAdmin();
+  }, []);
 
   useEffect(() => {
     const fetchProfile = async () => {
@@ -133,7 +152,17 @@ export default function Settings() {
             </button>
             <h1 className="text-xl font-bold tracking-tight text-slate-800">Profile Settings</h1>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-3">
+            {showAdminLink && (
+              <a
+                href="/admin.html"
+                className="flex items-center gap-1.5 text-sm font-semibold text-indigo-600 hover:text-indigo-800"
+                title="Admin dashboard"
+              >
+                <Shield size={18} />
+                Admin
+              </a>
+            )}
             <button onClick={() => navigate('/history')} className="text-sm font-medium text-slate-600 hover:text-blue-600 transition-colors">
               View History
             </button>

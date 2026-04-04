@@ -1,5 +1,5 @@
 # Render Blueprint — https://render.com/docs/blueprint-spec
-# Connect repo in Render dashboard; set secret env vars there (GEMINI_API_KEY, MONGODB_URI, VITE_*, FIREBASE_SERVICE_ACCOUNT_JSON).
+# Connect repo in Render dashboard; set secret env vars there (GEMINI_API_KEY, MONGODB_URI, VITE_*, FIREBASE_SERVICE_ACCOUNT_JSON, ADMIN_EMAIL for /admin.html).
 
 services:
   - type: web
