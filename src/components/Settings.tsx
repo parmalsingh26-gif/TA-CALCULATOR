@@ -17,6 +17,8 @@ const emptyForm = {
   passNo: '',
   headquarter: '',
   appointmentDate: '',
+  billUnit: '',
+  billFormatPreference: 'GA31' as 'GA31' | 'WR',
 };
 
 export default function Settings() {
@@ -59,6 +61,8 @@ export default function Settings() {
               passNo: data.passNo ?? '',
               headquarter: data.headquarter ?? '',
               appointmentDate: data.appointmentDate ?? '',
+              billUnit: typeof data.billUnit === 'string' ? data.billUnit : '',
+              billFormatPreference: data.billFormatPreference === 'WR' ? 'WR' : 'GA31',
             });
           }
         } else if (!cancelled) {
@@ -81,7 +85,7 @@ export default function Settings() {
     };
   }, []);
 
-  const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
     setFormData({ ...formData, [e.target.name]: e.target.value });
   };
 
@@ -227,6 +231,31 @@ export default function Settings() {
               <div className="space-y-1.5 md:col-span-2">
                 <label className="text-sm font-semibold text-slate-700">Headquarter</label>
                 <input type="text" name="headquarter" value={formData.headquarter} onChange={handleChange} className="w-full px-4 py-2.5 rounded-xl border border-slate-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-200 outline-none transition-all" placeholder="e.g., New Delhi" />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-sm font-semibold text-slate-700">Bill Unit (WR form)</label>
+                <input
+                  type="text"
+                  name="billUnit"
+                  value={formData.billUnit}
+                  onChange={handleChange}
+                  className="w-full px-4 py-2.5 rounded-xl border border-slate-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-200 outline-none transition-all"
+                  placeholder="822102"
+                />
+                <p className="text-xs text-slate-500">Western Railway Excel header. Leave blank to use 822102.</p>
+              </div>
+              <div className="space-y-1.5 md:col-span-2">
+                <label className="text-sm font-semibold text-slate-700">Choose Bill Print Format</label>
+                <select
+                  name="billFormatPreference"
+                  value={formData.billFormatPreference}
+                  onChange={handleChange}
+                  className="w-full px-4 py-2.5 rounded-xl border border-slate-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-200 outline-none transition-all bg-white"
+                >
+                  <option value="GA31">Standard Form (G.A. 31)</option>
+                  <option value="WR">Western Railway Format</option>
+                </select>
+                <p className="text-xs text-slate-500">Used for Excel / PDF export from the dashboard preview.</p>
               </div>
             </div>
 

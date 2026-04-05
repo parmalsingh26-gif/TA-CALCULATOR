@@ -7,6 +7,7 @@ import path from 'path';
 import admin from 'firebase-admin';
 import mongoose from 'mongoose';
 import PDFDocument from 'pdfkit';
+import JSZip from 'jszip';
 import { User } from './models/user.js';
 import { TABillHistory } from './models/taBillHistory.js';
 import fs from 'fs';
@@ -108,6 +109,12 @@ function numberToWords(num: number): string {
   return `${words} Only`;
 }
 
+type BillFormat = 'GA31' | 'WR';
+
+function normalizeBillFormat(v: unknown): BillFormat {
+  return v === 'WR' ? 'WR' : 'GA31';
+}
+
 type ProfilePayload = {
   employeeName?: string;
   basicPay?: string;
@@ -120,6 +127,10 @@ type ProfilePayload = {
   passNo?: string;
   headquarter?: string;
   monthYear?: string;
+  /** Saved user preference; also passed on render/generate for export routing. */
+  billFormatPreference?: BillFormat;
+  /** Western Railway bill unit code (WR Excel header). Defaults to 822102 if omitted. */
+  billUnit?: string;
 };
 
 /** Persist enough data to rebuild the same TA workbook from history. */
@@ -176,8 +187,8 @@ USER PROFILE:
  - Pass No. / UPN No.: (provided directly in the user form; do not try to guess from documents)
 
 YOUR RESPONSIBILITY (do not offload math to the user):
-- The user supplies times, dates, stations, and narrative; YOU must infer/compute total absence hours per calendar day from HQ, choose the correct DA tier (30% / 70% / 100%), choose the correct daily Base Rate from Pay Level, compute each row's amount, and set taPercentage accordingly.
-- Never leave amounts or absence hours for the user to calculate. Every ta_bill row must have numeric absenceHours, baseRate, amount, and a taPercentage string ("30%", "70%", or "100%") matching the tier used.
+- The user supplies times, dates, stations, and narrative; YOU must infer/compute total absence hours per calendar day from HQ, choose the correct DA tier, choose the correct daily Base Rate from Pay Level, compute each row's amount, and set taPercentage accordingly.
+- Never leave amounts or absence hours for the user to calculate. Every ta_bill row must have numeric absenceHours, baseRate, amount, and a taPercentage string. Normally use one of: "0%", "25%", "30%", "50%", "70%", "100%" matching the rules. ONLY when applying CRITICAL RULE H (continuous night stay / outstation halt with NO travel on those full calendar days), you may use "200%", "300%", "600%", etc., as specified there—never for any day that includes travel.
 
 1. DAILY ALLOWANCE — 100% BASE RATE (from Pay Level only for TA math):
 Use the user's Pay Level: ${pl}.
@@ -195,8 +206,9 @@ TA is calculated strictly per CALENDAR DAY (00:00 to 24:00).
 - Total Absence 6 to 12 hours in a day = 70% of the Base Rate.
 - Total Absence > 12 hours in a day = 100% of the Base Rate.
 
-RULE A - MULTIPLE JOURNEYS ON THE SAME DATE:
-If there are multiple journeys/trains on the same calendar date, you MUST aggregate (sum) the total hours away from the Headquarter for that entire day. The MAXIMUM TA for one date is 100%. Do not calculate percentages per train. Calculate the percentage based on the TOTAL hours for that date. Show the journey legs, but only apply the final calculated Amount to the last leg of that date (put 0 for intermediate legs), or combine them logically.
+RULE A - MULTIPLE JOURNEYS ON SAME DATE (MAX 100% CAP):
+If there are multiple journeys/trains on the SAME calendar date, AGGREGATE the total hours away from HQ.
+CRITICAL: The MAXIMUM TA for any single calendar date involving travel is 100%. NEVER add percentages to exceed 100% for a single day of travel. Show journey legs if needed, but only the last leg of that date carries the full day's TA amount (0 on intermediate legs), or combine them logically.
 
 CRITICAL RULE G - ABSOLUTE DASH ('-') FOR MIDNIGHT CROSSING (STRICT OVERRIDE):
 When splitting a continuous overnight journey across two dates, you are STRICTLY FORBIDDEN from using "00:00" or "24:00" for the split times. YOU MUST USE THE EXACT STRING "-".
@@ -231,6 +243,14 @@ If only ONE facility is provided (either "Free Boarding" OR "Free Lodging"), the
 RULE E - LEAVE ON TOUR:
 If the employee mentions being on Casual Leave (CL), Restricted Holiday (RH), Sick Leave, or any other Leave on a specific calendar date during the tour, NO TA (0%) is admissible for that date.
 
+CRITICAL RULE H - CONTINUOUS NIGHT STAY / OUTSTATION HALT (THE ONLY EXCEPTION FOR >100%):
+If the user stays and works at the SAME outstation for multiple FULL calendar days (00:00 to 24:00) with NO travel, consolidate those days.
+- Combine the dates (e.g., "16.08.25 to 17.08.25").
+- Set departureTime: "-", arrivalTime: "-", from: "Night Stay/Work @ [Station Name]", to: "-".
+- Set taPercentage based on days × 100% (e.g., 2 days = "200%", 3 days = "300%", 6 days = "600%").
+- Set absenceHours to the total calculated hours (e.g., 48, 72, 144).
+STRICT LIMIT: NEVER apply >100% for any day involving travel. The >100% rule is ONLY for continuous 24-hour halts (no train/journey on those calendar dates). Do not consolidate a day that has any rail/road journey leg.
+
 CRITICAL RULE F - "ABSENCE FROM HQ" DEFINITION (DO NOT CALCULATE TRAIN DURATION):
 "Absence Hours" is NEVER just the duration of the train journey. It is the TOTAL continuous time the employee is away from their Headquarter (HQ).
 - FIRST DAY OF TOUR: Absence starts from the Departure Time from HQ until 24:00 (Midnight). (e.g., Leave HQ at 17:00. Absence for Day 1 = 17:00 to 24:00 = 7 hours -> 70% TA).
@@ -238,7 +258,7 @@ CRITICAL RULE F - "ABSENCE FROM HQ" DEFINITION (DO NOT CALCULATE TRAIN DURATION)
 - LAST DAY OF TOUR: Absence is from 00:00 until the Arrival Time back at HQ. (e.g., Return HQ at 08:00. Absence for Day 3 = 00:00 to 08:00 = 8 hours -> 70% TA).
 DO NOT SUM TRAIN TRAVEL TIMES. Calculate the absence from the moment they step out of HQ until they return (split by midnight).
 
-amount per row = (Base Rate) × (0.30 or 0.70 or 1.00 per that calendar day's tier for that row), rounded reasonably to rupees (2 decimals in JSON numbers). For RULE A same-day legs, amount is 0 on intermediate legs; only the last leg of that date carries the full day's TA amount.
+amount per row = (Base Rate) × (applicable fraction from tier, including 0.25/0.50 from RULE D, or combined days for CRITICAL RULE H), rounded to rupees (2 decimals in JSON numbers). For RULE A same-day legs, amount is 0 on intermediate legs; only the last leg of that date carries the full day's TA amount. For CRITICAL RULE H consolidated night-stay rows, amount must equal baseRate × (taPercentage numeric / 100) for the consolidated period.
 
 3. OBJECT OF JOURNEY (OFFICIAL PURPOSE) – DOCUMENT-BASED:
 Read any attached government/office documents (office orders, duty letters, sanction memos, etc.) and the user's textual description to extract the clear official purpose / object of the journey.
@@ -252,11 +272,12 @@ If km missing but money claimed, sanity-check against these rates.
 
 WORKFLOW:
 1. Parse manual journey text and any attached documents.
-2. Build a chronological journey log; split midnight-crossing journeys into separate calendar days with "-" dash formatting per CRITICAL RULE G (never "24:00" or "00:00" in those four fields); aggregate all same-date legs into one daily total absence before choosing 30%/70%/100% per RULE A.
-3. For each calendar day in scope, compute absenceHours from HQ absence per RULE F (not train block-to-block time), then baseRate, taPercentage, and amount for ta_bill (respecting intermediate-leg amount 0 when showing multiple legs on one date).
-4. For each ta_bill row, also determine objectOfJourney from the documents/text as described above.
-5. Build contingency_bill rows where local travel exists.
-6. Each ta_bill row MUST include: date, trainNo, departureTime, arrivalTime, from, to, absenceHours (number), baseRate (number), taPercentage, amount (number), objectOfJourney (string). departureTime, arrivalTime, from, and to may be the string "-" where CRITICAL RULE G requires it; never use "24:00" or "00:00" as placeholders—use "-" only.
+2. Build a chronological journey log; split midnight-crossing journeys into separate calendar days with "-" dash formatting per CRITICAL RULE G (never "24:00" or "00:00" in those four fields); aggregate all same-date travel legs into one daily total absence before choosing the tier per RULE A (max 100% per travel day).
+3. Apply CRITICAL RULE H only for continuous night stay / outstation halts with no travel on those dates; merge into one row with taPercentage = days × 100% (e.g. "200%", "600%") and total absenceHours.
+4. For each ta_bill row, compute absenceHours from HQ absence per RULE F (not train block-to-block time), then baseRate, taPercentage, and amount (respecting intermediate-leg amount 0 when showing multiple legs on one date).
+5. For each ta_bill row, determine objectOfJourney from the documents/text as described above.
+6. Build contingency_bill rows where local travel exists.
+7. Each ta_bill row MUST include: date, trainNo, departureTime, arrivalTime, from, to, absenceHours (number), baseRate (number), taPercentage, amount (number), objectOfJourney (string). departureTime, arrivalTime, from, and to may be the string "-" where CRITICAL RULE G or CRITICAL RULE H requires it; never use "24:00" or "00:00" as placeholders—use "-" only.
 
 OUTPUT FORMAT:
 Return ONLY valid JSON with keys "ta_bill" and "contingency_bill" matching the schema. No markdown, no extra text.
@@ -284,6 +305,33 @@ type ContingencyRow = {
   rate?: string;
   amount: number;
 };
+
+type ExcelBuildParams = {
+  profile: ProfilePayload;
+  taRows: TABillRow[];
+  contingencyRows: ContingencyRow[];
+  totalTaAmount: number;
+  totalContingencyAmount: number;
+  billFormat?: BillFormat;
+};
+
+/** For WR summary: 200% → two 100% units; remainder bands 70 / 30. */
+function tallyTaPercentSummary(rows: TABillRow[]): { n100: number; n70: number; n30: number } {
+  let n100 = 0;
+  let n70 = 0;
+  let n30 = 0;
+  for (const r of rows) {
+    const m = String(r.taPercentage ?? '').match(/([\d.]+)/);
+    const n = m ? parseFloat(m[1]) : NaN;
+    if (!Number.isFinite(n) || n <= 0) continue;
+    const full = Math.floor(n / 100);
+    n100 += full;
+    const rem = Math.round(n - full * 100);
+    if (rem >= 70) n70 += 1;
+    else if (rem >= 30) n30 += 1;
+  }
+  return { n100, n70, n30 };
+}
 
 function excelColToNumber(letters: string): number {
   let n = 0;
@@ -341,13 +389,7 @@ function widthForObjectOfJourneyColumn(header: string, rows: TABillRow[]): numbe
   return Math.min(70, Math.max(26, max));
 }
 
-function buildExcelBuffer(params: {
-  profile: ProfilePayload;
-  taRows: TABillRow[];
-  contingencyRows: ContingencyRow[];
-  totalTaAmount: number;
-  totalContingencyAmount: number;
-}) {
+function buildGA31ExcelBuffer(params: ExcelBuildParams) {
   const { profile, taRows, contingencyRows, totalTaAmount } = params;
   const {
     employeeName,
@@ -728,13 +770,493 @@ function buildExcelBuffer(params: {
   return workbook.xlsx.writeBuffer();
 }
 
-async function buildPdfBuffer(params: {
+function buildWesternRailwayExcelBuffer(params: ExcelBuildParams) {
+  const { profile, taRows, contingencyRows, totalTaAmount, totalContingencyAmount } = params;
+  const {
+    employeeName = '',
+    basicPay = '',
+    payLevel = '',
+    designation = '',
+    pfNo = '',
+    headquarter = '',
+    monthYear = '',
+    appointmentDate = '',
+    billUnit: profileBillUnit,
+  } = profile;
+  const billUnit = (profileBillUnit && String(profileBillUnit).trim()) || '822102';
+  const doa = appointmentDate ?? '';
+
+  /** Official WR sheet: Calibri 11 (Arial is a close substitute if Calibri unavailable). */
+  const F: Partial<ExcelJS.Font> = { name: 'Calibri', size: 11 };
+  const FB: Partial<ExcelJS.Font> = { name: 'Calibri', size: 11, bold: true };
+
+  const applyThinBorder = (cell: ExcelJS.Cell) => {
+    cell.border = {
+      top: { style: 'thin' },
+      left: { style: 'thin' },
+      bottom: { style: 'thin' },
+      right: { style: 'thin' },
+    };
+  };
+
+  const setFont = (cell: ExcelJS.Cell, bold = false) => {
+    cell.font = { ...(bold ? FB : F) };
+  };
+
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = 'TA Bill Automator';
+  workbook.created = new Date();
+
+  const ws = workbook.addWorksheet('WR TA Journal');
+  ws.views = [{ showGridLines: false }];
+  ws.pageSetup = {
+    paperSize: 9,
+    orientation: 'landscape',
+    fitToPage: true,
+    fitToWidth: 1,
+    fitToHeight: 0,
+    margins: { left: 0.2, right: 0.2, top: 0.4, bottom: 0.4, header: 0, footer: 0 },
+  };
+
+  const wrWidths = [14, 10, 9, 9, 12, 12, 8, 11, 26, 12];
+  wrWidths.forEach((w, i) => {
+    ws.getColumn(i + 1).width = w;
+  });
+
+  // ----- Rows 1–2: main titles (centered, no borders) -----
+  ws.mergeCells('A1:J1');
+  const t1 = ws.getCell('A1');
+  t1.value = 'WESTERN RAILWAY';
+  t1.font = { ...FB };
+  t1.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+  ws.getRow(1).height = 22;
+
+  ws.mergeCells('A2:J2');
+  const t2 = ws.getCell('A2');
+  t2.value = 'TRAVELLING ALLOWANCE JOURNAL';
+  t2.font = { ...FB };
+  t2.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+  ws.getRow(2).height = 22;
+
+  ws.mergeCells('A3:J3');
+  const r3 = ws.getCell('A3');
+  r3.value = `Journal of duties performed by Shri ${employeeName} for which allowance for month ${monthYear}`;
+  setFont(r3);
+  r3.alignment = { horizontal: 'left', vertical: 'middle', wrapText: true };
+  ws.getRow(3).height = 28;
+
+  // ----- Rows 4–7: profile grid (A4:J7), bordered; labels shaded -----
+  const labelFill: ExcelJS.Fill = {
+    type: 'pattern',
+    pattern: 'solid',
+    fgColor: { argb: 'FFF2F2F2' },
+  };
+
+  const isProfileLabelCell = (row: number, col: number): boolean => {
+    if (row === 4) return col <= 2 || (col >= 5 && col <= 6) || col === 9;
+    if (row === 5 || row === 6) return col <= 2 || (col >= 7 && col <= 8);
+    if (row === 7) return col <= 2 || (col >= 5 && col <= 6);
+    return false;
+  };
+
+  ws.mergeCells('A4:B4');
+  ws.getCell('A4').value = 'PF No.';
+  ws.mergeCells('C4:D4');
+  ws.getCell('C4').value = pfNo;
+  ws.mergeCells('E4:F4');
+  ws.getCell('E4').value = 'Bill Unit';
+  ws.mergeCells('G4:H4');
+  ws.getCell('G4').value = billUnit;
+  ws.getCell('I4').value = 'Month';
+  ws.getCell('J4').value = monthYear;
+
+  ws.mergeCells('A5:B5');
+  ws.getCell('A5').value = 'Name';
+  ws.mergeCells('C5:F5');
+  ws.getCell('C5').value = employeeName;
+  ws.mergeCells('G5:H5');
+  ws.getCell('G5').value = 'Head Quarters';
+  ws.mergeCells('I5:J5');
+  ws.getCell('I5').value = headquarter;
+
+  ws.mergeCells('A6:B6');
+  ws.getCell('A6').value = 'Designation';
+  ws.mergeCells('C6:F6');
+  ws.getCell('C6').value = designation;
+  ws.mergeCells('G6:H6');
+  ws.getCell('G6').value = 'D.O.A.';
+  ws.mergeCells('I6:J6');
+  ws.getCell('I6').value = doa;
+
+  ws.mergeCells('A7:B7');
+  ws.getCell('A7').value = 'Basic Pay';
+  ws.mergeCells('C7:D7');
+  ws.getCell('C7').value = basicPay;
+  ws.mergeCells('E7:F7');
+  ws.getCell('E7').value = 'Pay Level';
+  ws.mergeCells('G7:J7');
+  ws.getCell('G7').value = payLevel;
+
+  for (let pr = 4; pr <= 7; pr++) {
+    ws.getRow(pr).height = 22;
+    for (let pc = 1; pc <= 10; pc++) {
+      const cell = ws.getRow(pr).getCell(pc);
+      applyThinBorder(cell);
+      const label = isProfileLabelCell(pr, pc);
+      if (label) {
+        cell.font = { ...FB };
+        cell.fill = labelFill;
+        cell.alignment = { horizontal: 'right', vertical: 'middle', wrapText: true };
+      } else {
+        setFont(cell);
+        cell.alignment = { horizontal: 'left', vertical: 'middle', wrapText: true, indent: 1 };
+      }
+    }
+  }
+
+  // Narrative lines + spacer before TA table (unchanged wording)
+  ws.mergeCells('A8:J8');
+  const r8 = ws.getCell('A8');
+  r8.value = `claimed. Design: ${designation} Pay: ${basicPay} Level-${payLevel} of 7th CPC D.O.A.: ${doa}`;
+  setFont(r8);
+  r8.alignment = { horizontal: 'left', vertical: 'middle', wrapText: true };
+  ws.getRow(8).height = 26;
+
+  ws.mergeCells('A9:J9');
+  const r9 = ws.getCell('A9');
+  r9.value = 'Rules by which governed';
+  setFont(r9);
+  r9.alignment = { horizontal: 'left', vertical: 'middle', wrapText: true };
+  ws.getRow(9).height = 20;
+
+  ws.getRow(10).height = 10;
+
+  // ----- Table column headers -----
+  const headerRow = 11;
+  const headers = [
+    'Month & Date',
+    'Train No.',
+    'Time Left',
+    'Time arrived',
+    'Station From',
+    'Station To',
+    'Kilo meter',
+    'Day/Night',
+    'OBJECT OF JOURNEY',
+    'Amt (Rs)',
+  ];
+  for (let c = 1; c <= 10; c++) {
+    const cell = ws.getRow(headerRow).getCell(c);
+    cell.value = headers[c - 1];
+    setFont(cell, true);
+    cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+    applyThinBorder(cell);
+  }
+  ws.getRow(headerRow).height = 22;
+
+  const dataStart = headerRow + 1;
+  let ri = dataStart;
+  for (const d of taRows) {
+    const row = ws.getRow(ri++);
+    row.getCell(1).value = d?.date ?? null;
+    row.getCell(2).value = d?.trainNo ?? null;
+    row.getCell(3).value = d?.departureTime ?? null;
+    row.getCell(4).value = d?.arrivalTime ?? null;
+    row.getCell(5).value = d?.from ?? null;
+    row.getCell(6).value = d?.to ?? null;
+    row.getCell(7).value = '';
+    row.getCell(8).value = d?.taPercentage ?? null;
+    row.getCell(9).value = d?.objectOfJourney ?? null;
+    row.getCell(10).value = Number(d?.amount ?? 0) || 0;
+    for (let c = 1; c <= 10; c++) {
+      const cell = row.getCell(c);
+      applyThinBorder(cell);
+      setFont(cell);
+      cell.alignment = {
+        vertical: 'middle',
+        horizontal: c === 9 ? 'left' : 'center',
+        wrapText: true,
+      };
+    }
+    row.getCell(10).numFmt = '#,##0.00';
+    const oj = String(d?.objectOfJourney ?? '');
+    row.height = Math.min(120, Math.max(18, 14 + Math.ceil(oj.length / 40) * 13));
+    row.commit();
+  }
+
+  /** Last row of the journey table body; if no data rows, first data row is reserved before summary. */
+  const lastRow = taRows.length === 0 ? dataStart : ri - 1;
+  const summ = tallyTaPercentSummary(taRows);
+  const grandTotal = totalTaAmount + totalContingencyAmount;
+  const taStr = Number(totalTaAmount).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const contStr = Number(totalContingencyAmount).toLocaleString('en-IN', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  const grandStr = Number(grandTotal).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+  const L = lastRow;
+  let absR = L + 1;
+  ws.mergeCells(`A${absR}:J${absR}`);
+  const sumCell = ws.getCell(`A${absR}`);
+  sumCell.value = `Summary of 100% TA: ${summ.n100}   70%: ${summ.n70}   30%: ${summ.n30}   TOTAL CONTINGENT AMOUNT: Rs. ${contStr}`;
+  setFont(sumCell);
+  sumCell.alignment = { horizontal: 'left', vertical: 'middle', wrapText: true };
+  ws.getRow(absR).height = 22;
+  absR++;
+
+  ws.mergeCells(`A${absR}:J${absR}`);
+  const totCell = ws.getCell(`A${absR}`);
+  totCell.value = `TOTAL AMOUNT (TA + CONT.) RUPEES (TA Rs. ${taStr} + Cont. Rs. ${contStr}) = Rs. ${grandStr}`;
+  setFont(totCell, true);
+  totCell.alignment = { horizontal: 'left', vertical: 'middle', wrapText: true };
+  ws.getRow(absR).height = 24;
+  absR++;
+
+  ws.getRow(absR).height = 8;
+  absR++;
+
+  const decl = [
+    '1. The TA claimed by me has not been claimed before and will not be claimed hereafter.',
+    '2. Conveyance charge claimed has actually been spent by me accordingly to local muncipal rates.',
+    '3. Cheapest mode of conveyance was utilized.',
+    '4. The journey performed by road for which conveyance has been claimed was over 1.6 km.',
+  ];
+  for (let i = 0; i < 4; i++) {
+    ws.mergeCells(`A${absR}:J${absR}`);
+    const dc = ws.getCell(`A${absR}`);
+    dc.value = decl[i];
+    setFont(dc);
+    dc.alignment = { horizontal: 'left', vertical: 'middle', wrapText: true };
+    ws.getRow(absR).height = 20;
+    absR++;
+  }
+
+  ws.getRow(absR).height = 8;
+  absR++;
+
+  ws.mergeCells(`G${absR}:J${absR}`);
+  const claimSig = ws.getCell(`G${absR}`);
+  claimSig.value = 'Signature of Officer claiming TA';
+  setFont(claimSig);
+  claimSig.alignment = { horizontal: 'right', vertical: 'bottom', wrapText: true };
+  ws.getRow(absR).height = 36;
+  absR++;
+
+  ws.getRow(absR).height = 8;
+  absR++;
+
+  ws.mergeCells(`A${absR}:J${absR}`);
+  const clarify = ws.getCell(`A${absR}`);
+  clarify.value = `I hereby clarify that Shri ${employeeName} ${designation} was absent on duty from his Head Quarter station during charges for in the bill on Railway Business and that the officer performed the journey by Rail / Sea / Air / Raod and was allowed / not allowed free pass of loco motion at the express of Governement local fund of Indian State.`;
+  setFont(clarify);
+  clarify.alignment = { horizontal: 'left', vertical: 'top', wrapText: true };
+  ws.getRow(absR).height = 45;
+  absR++;
+
+  ws.mergeCells(`A${absR}:J${absR}`);
+  setFont(ws.getCell(`A${absR}`));
+  ws.getRow(absR).height = 50;
+  absR++;
+
+  ws.mergeCells(`A${absR}:C${absR}`);
+  const s1 = ws.getCell(`A${absR}`);
+  s1.value = 'Countersigned';
+  setFont(s1, true);
+  s1.alignment = { horizontal: 'center', vertical: 'bottom', wrapText: true };
+  ws.mergeCells(`D${absR}:F${absR}`);
+  const s2 = ws.getCell(`D${absR}`);
+  s2.value = 'Controlling Officer';
+  setFont(s2, true);
+  s2.alignment = { horizontal: 'center', vertical: 'bottom', wrapText: true };
+  ws.mergeCells(`G${absR}:J${absR}`);
+  const s3 = ws.getCell(`G${absR}`);
+  s3.value = 'Signature of Head of the Office';
+  setFont(s3, true);
+  s3.alignment = { horizontal: 'center', vertical: 'bottom', wrapText: true };
+  ws.getRow(absR).height = 40;
+
+  ws.pageSetup.printArea = `A1:J${absR}`;
+
+  const cont = workbook.addWorksheet('Contingency');
+  cont.views = [{ showGridLines: false }];
+  cont.pageSetup = { paperSize: 9, orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0 };
+  cont.getColumn(1).width = 12;
+  cont.getColumn(2).width = 44;
+  cont.getColumn(3).width = 10;
+  cont.getColumn(4).width = 12;
+  cont.getColumn(5).width = 14;
+  cont.mergeCells('A1:E2');
+  cont.getCell('A1').value = 'CONTINGENCY EXPENSES';
+  cont.getCell('A1').font = { name: 'Calibri', size: 11, bold: true };
+  cont.getCell('A1').alignment = { vertical: 'middle', horizontal: 'center' };
+  cont.getRow(1).height = 22;
+  cont.getRow(2).height = 18;
+  for (let c = 1; c <= 5; c++) cont.getRow(2).getCell(c).border = { bottom: { style: 'thin', color: { argb: 'FF000000' } } };
+
+  const wrApplyDoubleBottom = (cell: ExcelJS.Cell) => {
+    cell.border = {
+      ...(cell.border || {}),
+      bottom: { style: 'double' },
+      left: cell.border?.left || { style: 'thin' },
+      right: cell.border?.right || { style: 'thin' },
+      top: cell.border?.top || { style: 'thin' },
+    };
+  };
+
+  const cHeader = 10;
+  const hRow = cont.getRow(cHeader);
+  hRow.values = ['Date', 'Particulars', 'KM', 'Rate/Km', 'Amount (₹)'];
+  hRow.eachCell((cell) => {
+    setFont(cell, true);
+    cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+    applyThinBorder(cell);
+  });
+  hRow.height = 20;
+
+  const cStart = cHeader + 1;
+  let cr = cStart;
+  for (const d of contingencyRows) {
+    const row = cont.getRow(cr++);
+    row.getCell(1).value = d?.date ?? null;
+    row.getCell(2).value = d?.particulars ?? null;
+    row.getCell(3).value = d?.km ?? null;
+    row.getCell(4).value = d?.rate ?? null;
+    row.getCell(5).value = Number(d?.amount ?? 0) || 0;
+    for (let c = 1; c <= 5; c++) {
+      const cell = row.getCell(c);
+      applyThinBorder(cell);
+      setFont(cell);
+      cell.alignment = { vertical: 'middle', horizontal: c === 5 ? 'right' : 'left', wrapText: true };
+    }
+    row.getCell(5).numFmt = '#,##0.00';
+    row.height = 18;
+    row.commit();
+  }
+  const cTotalRow = cont.getRow(cr);
+  cTotalRow.getCell(4).value = 'GRAND TOTAL';
+  setFont(cTotalRow.getCell(4), true);
+  cTotalRow.getCell(4).alignment = { vertical: 'middle', horizontal: 'right' };
+  cTotalRow.getCell(5).value =
+    contingencyRows.length === 0 ? 0 : { formula: `SUM(E${cStart}:E${cr - 1})` };
+  setFont(cTotalRow.getCell(5), true);
+  cTotalRow.getCell(5).numFmt = '#,##0.00';
+  for (let c = 1; c <= 5; c++) applyThinBorder(cTotalRow.getCell(c));
+  wrApplyDoubleBottom(cTotalRow.getCell(5));
+  cTotalRow.height = 18;
+  cTotalRow.commit();
+
+  return workbook.xlsx.writeBuffer();
+}
+
+async function buildExcelBuffer(params: ExcelBuildParams): Promise<ExcelJS.Buffer> {
+  if (normalizeBillFormat(params.billFormat) === 'WR') {
+    return buildWesternRailwayExcelBuffer(params);
+  }
+  return buildGA31ExcelBuffer(params);
+}
+
+async function buildPdfWesternRailwayBuffer(params: {
   profile: ProfilePayload;
   taRows: TABillRow[];
   contingencyRows: ContingencyRow[];
   totalTaAmount: number;
   totalContingencyAmount: number;
 }) {
+  const { profile, taRows, contingencyRows, totalTaAmount, totalContingencyAmount } = params;
+  const doc = new PDFDocument({ size: 'A4', layout: 'landscape', margin: 28 });
+  const chunks: Buffer[] = [];
+  doc.on('data', (c) => chunks.push(c));
+  doc.fontSize(14).fillColor('#000000').text('WESTERN RAILWAY', { align: 'center' });
+  doc.fontSize(11).text('TRAVELLING ALLOWANCE JOURNAL', { align: 'center' });
+  doc.moveDown(0.4);
+  doc.fontSize(8).text(
+    `PF: ${profile.pfNo || ''}   Bill Unit: ${profile.ticketNo || ''}   HQ: ${profile.headquarter || ''}   Month: ${profile.monthYear || ''}`
+  );
+  doc.text(
+    `Name: ${profile.employeeName || ''}   Desig: ${profile.designation || ''}   Pay: ${profile.basicPay || ''}   Level: ${profile.payLevel || ''}   DOA: ${profile.appointmentDate || ''}`
+  );
+  doc.moveDown(0.3);
+
+  const startX = doc.x;
+  let y = doc.y;
+  const colW = [52, 44, 38, 38, 48, 48, 32, 44, 130, 52];
+  const headers = [
+    'Month & Date',
+    'Train No.',
+    'Time Left',
+    'Time arr.',
+    'Stn From',
+    'Stn To',
+    'Km',
+    'TA%',
+    'OBJECT OF JOURNEY',
+    'Amt',
+  ];
+  const rowH = 16;
+  const drawRow = (yy: number, cells: string[], hdr = false) => {
+    let x = startX;
+    doc.font(hdr ? 'Helvetica-Bold' : 'Helvetica').fontSize(7);
+    for (let i = 0; i < cells.length; i++) {
+      doc.rect(x, yy, colW[i], rowH).stroke();
+      const align = i === 8 ? 'left' : i === 9 ? 'right' : 'center';
+      doc.text(cells[i], x + 2, yy + 4, { width: colW[i] - 4, align: align as 'left' | 'right' | 'center' });
+      x += colW[i];
+    }
+  };
+
+  drawRow(y, headers, true);
+  y += rowH;
+  for (const r of taRows) {
+    drawRow(y, [
+      r.date || '',
+      r.trainNo || '',
+      r.departureTime || '',
+      r.arrivalTime || '',
+      r.from || '',
+      r.to || '',
+      '',
+      r.taPercentage || '',
+      r.objectOfJourney || '',
+      String(Number(r.amount ?? 0).toFixed(2)),
+    ]);
+    y += rowH;
+    if (y > doc.page.height - 100) {
+      doc.addPage();
+      y = 50;
+      drawRow(y, headers, true);
+      y += rowH;
+    }
+  }
+
+  const summ = tallyTaPercentSummary(taRows);
+  y += 4;
+  doc.fontSize(8).text(
+    `TA summary — 100% units: ${summ.n100}   70%: ${summ.n70}   30%: ${summ.n30}     TOTAL ₹ ${Number(totalTaAmount).toFixed(2)}`,
+    startX,
+    y
+  );
+  y += 14;
+  doc.font('Helvetica-Bold').text(`In Words: ${numberToWords(totalTaAmount)}`, startX, y);
+  y += 24;
+  doc.font('Helvetica').fontSize(8).text('Contingency total: ' + Number(totalContingencyAmount).toFixed(2), startX, y);
+
+  doc.end();
+  await new Promise<void>((resolve) => doc.on('end', resolve));
+  return Buffer.concat(chunks);
+}
+
+async function buildPdfBuffer(params: {
+  profile: ProfilePayload;
+  taRows: TABillRow[];
+  contingencyRows: ContingencyRow[];
+  totalTaAmount: number;
+  totalContingencyAmount: number;
+  billFormat?: BillFormat;
+}) {
+  if (normalizeBillFormat(params.billFormat) === 'WR') {
+    return buildPdfWesternRailwayBuffer(params);
+  }
   // Simple, reliable PDF export (table-style) – keeps numbers strict.
   const { profile, taRows, contingencyRows, totalTaAmount, totalContingencyAmount } = params;
   const doc = new PDFDocument({ size: 'A4', layout: 'landscape', margin: 30 });
@@ -1024,7 +1546,10 @@ app.post('/api/settings', verifyToken, express.json({ limit: '64kb' }), async (r
       passNo = '',
       headquarter = '',
       appointmentDate = '',
+      billUnit = '',
+      billFormatPreference: rawBillFmt = 'GA31',
     } = req.body || {};
+    const billFormatPreference = rawBillFmt === 'WR' ? 'WR' : 'GA31';
 
     await User.findOneAndUpdate(
       { uid },
@@ -1041,6 +1566,8 @@ app.post('/api/settings', verifyToken, express.json({ limit: '64kb' }), async (r
         passNo,
         headquarter,
         appointmentDate,
+        billUnit: String(billUnit || '').trim(),
+        billFormatPreference,
       },
       { upsert: true, new: true, setDefaultsOnInsert: true }
     );
@@ -1294,7 +1821,8 @@ app.get('/api/ta-bills/history/:id/file', verifyToken, async (req, res) => {
     }
     const uid = (req as any).user.uid;
     const { id } = req.params;
-    const format = req.query.format === 'pdf' ? 'pdf' : 'xlsx';
+    const qf = String(req.query.format || 'xlsx').toLowerCase();
+    const format = qf === 'pdf' ? 'pdf' : qf === 'zip' ? 'zip' : 'xlsx';
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return res.status(400).json({ error: 'Invalid bill id' });
     }
@@ -1317,9 +1845,17 @@ app.get('/api/ta-bills/history/:id/file', verifyToken, async (req, res) => {
     const totalContingencyAmount = contingencyRows.reduce((s, r) => s + (Number(r.amount) || 0), 0);
 
     const safeName = (profile.employeeName || 'TA_Bill').replace(/\s+/g, '_');
+    const billFormat = normalizeBillFormat(profile.billFormatPreference);
 
     if (format === 'pdf') {
-      const pdf = await buildPdfBuffer({ profile, taRows, contingencyRows, totalTaAmount, totalContingencyAmount });
+      const pdf = await buildPdfBuffer({
+        profile,
+        taRows,
+        contingencyRows,
+        totalTaAmount,
+        totalContingencyAmount,
+        billFormat,
+      });
       res.setHeader('Content-Type', 'application/pdf');
       res.setHeader('Content-Disposition', `attachment; filename="TA_Bill_${safeName}.pdf"`);
       return res.send(pdf);
@@ -1331,7 +1867,27 @@ app.get('/api/ta-bills/history/:id/file', verifyToken, async (req, res) => {
       contingencyRows,
       totalTaAmount,
       totalContingencyAmount,
+      billFormat,
     });
+
+    if (format === 'zip') {
+      const pdfBuf = await buildPdfBuffer({
+        profile,
+        taRows,
+        contingencyRows,
+        totalTaAmount,
+        totalContingencyAmount,
+        billFormat,
+      });
+      const zip = new JSZip();
+      zip.file(`TA_Bill_${safeName}.xlsx`, Buffer.from(xlsxBuffer));
+      zip.file(`TA_Bill_${safeName}.pdf`, pdfBuf);
+      const zipOut = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', `attachment; filename="TA_Bill_${safeName}.zip"`);
+      return res.send(zipOut);
+    }
+
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="TA_Bill_${safeName}.xlsx"`);
     return res.send(Buffer.from(xlsxBuffer));
@@ -1369,7 +1925,11 @@ app.post('/api/generate-ta', verifyToken, upload.fields([
       headquarter,
       monthYear,
       manualDetails,
+      billFormat: bodyBillFormat,
+      billUnit: bodyBillUnit,
     } = req.body;
+
+    const billFormat = normalizeBillFormat(bodyBillFormat);
 
     const parts: any[] = [];
     
@@ -1405,7 +1965,7 @@ app.post('/api/generate-ta', verifyToken, upload.fields([
               taPercentage: {
                 type: Type.STRING,
                 description:
-                  "Calculated TA percentage based on the rules. Must be strictly one of: '0%', '25%', '30%', '50%', '70%', '100%'.",
+                  "Calculated TA percentage. Must be one of: '0%', '25%', '30%', '50%', '70%', '100%'. Values like '200%', '300%', '600%', etc., are STRICTLY FORBIDDEN unless applying CRITICAL RULE H (Continuous Night Stay / outstation halt with NO travel on those full days).",
               },
               amount: { type: Type.NUMBER },
               objectOfJourney: { type: Type.STRING, description: "Extract the official reason for this travel from documents or text." },
@@ -1512,6 +2072,8 @@ app.post('/api/generate-ta', verifyToken, upload.fields([
       passNo,
       headquarter,
       monthYear,
+      billUnit: String(bodyBillUnit ?? '').trim() || undefined,
+      billFormatPreference: billFormat,
     };
 
     if (mongoReady) {
@@ -1543,9 +2105,30 @@ app.post('/api/generate-ta', verifyToken, upload.fields([
       contingencyRows,
       totalTaAmount,
       totalContingencyAmount,
+      billFormat,
     });
 
-    res.setHeader('Content-Disposition', `attachment; filename="TA_Bill_${(employeeName || 'Generated').replace(/\s+/g, '_')}.xlsx"`);
+    const baseFile = `TA_Bill_${(employeeName || 'Generated').replace(/\s+/g, '_')}`;
+    const wantZip = String(req.body?.exportPackage ?? '').toLowerCase() === 'zip';
+    if (wantZip) {
+      const pdfBuf = await buildPdfBuffer({
+        profile,
+        taRows,
+        contingencyRows,
+        totalTaAmount,
+        totalContingencyAmount,
+        billFormat,
+      });
+      const zip = new JSZip();
+      zip.file(`${baseFile}.xlsx`, Buffer.from(buffer));
+      zip.file(`${baseFile}.pdf`, pdfBuf);
+      const zipOut = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', `attachment; filename="${baseFile}.zip"`);
+      return res.send(zipOut);
+    }
+
+    res.setHeader('Content-Disposition', `attachment; filename="${baseFile}.xlsx"`);
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.send(Buffer.from(buffer));
 
@@ -1579,6 +2162,7 @@ app.post('/api/generate-ta/preview', verifyToken, upload.fields([
       passNo: String(req.body.passNo ?? ''),
       headquarter: req.body.headquarter,
       monthYear: req.body.monthYear,
+      billUnit: String(req.body.billUnit ?? '').trim() || undefined,
     };
 
     const manualDetails = req.body.manualDetails;
@@ -1613,7 +2197,7 @@ app.post('/api/generate-ta/preview', verifyToken, upload.fields([
               taPercentage: {
                 type: Type.STRING,
                 description:
-                  "Calculated TA percentage based on the rules. Must be strictly one of: '0%', '25%', '30%', '50%', '70%', '100%'.",
+                  "Calculated TA percentage. Must be one of: '0%', '25%', '30%', '50%', '70%', '100%'. Values like '200%', '300%', '600%', etc., are STRICTLY FORBIDDEN unless applying CRITICAL RULE H (Continuous Night Stay / outstation halt with NO travel on those full days).",
               },
               amount: { type: Type.NUMBER },
               objectOfJourney: { type: Type.STRING, description: "Extract the official reason for this travel from documents or text." },
@@ -1714,53 +2298,81 @@ app.post('/api/generate-ta/preview', verifyToken, upload.fields([
   }
 });
 
-// Render endpoint: accepts edited JSON and returns Excel or PDF
+// Render endpoint: accepts edited JSON and returns Excel, PDF, or ZIP (both)
 app.post('/api/generate-ta/render', verifyToken, express.json({ limit: '2mb' }), async (req, res) => {
   try {
-    const { profile, travelData, format } = req.body || {};
+    const { profile: rawProfile, travelData, format, billFormat: bodyBillFormat } = req.body || {};
     const taRows = (travelData?.ta_bill || []) as TABillRow[];
     const contingencyRows = (travelData?.contingency_bill || []) as ContingencyRow[];
 
     const totalTaAmount = taRows.reduce((s, r) => s + (Number(r.amount) || 0), 0);
     const totalContingencyAmount = contingencyRows.reduce((s, r) => s + (Number(r.amount) || 0), 0);
 
+    const billFormat = normalizeBillFormat(
+      bodyBillFormat ?? (rawProfile as ProfilePayload | undefined)?.billFormatPreference
+    );
+    const profile = { ...(rawProfile || {}), billFormatPreference: billFormat } as ProfilePayload;
+
     const recordRenderHistory = async () => {
       if (!mongoReady) return;
       try {
         const uid = (req as any).user.uid;
-        const prof = (profile || {}) as ProfilePayload;
         await TABillHistory.create({
           userId: uid,
-          employeeName: prof.employeeName,
-          designation: prof.designation,
-          department: prof.department,
-          pfNo: prof.pfNo,
-          monthYear: prof.monthYear,
+          employeeName: profile.employeeName,
+          designation: profile.designation,
+          department: profile.department,
+          pfNo: profile.pfNo,
+          monthYear: profile.monthYear,
           generatedDate: new Date(),
           totalAmount: totalTaAmount + totalContingencyAmount,
           taAmount: totalTaAmount,
           contingencyAmount: totalContingencyAmount,
           journeyCount: taRows.length,
           contingencyCount: contingencyRows.length,
-          snapshot: snapshotForHistory(prof, travelData || { ta_bill: [], contingency_bill: [] }),
+          snapshot: snapshotForHistory(profile, travelData || { ta_bill: [], contingency_bill: [] }),
         });
       } catch (e) {
         console.error('Failed to save TA bill history (render):', e);
       }
     };
 
+    const baseName = `TA_Bill_${(profile.employeeName || 'Generated').replace(/\s+/g, '_')}`;
+    const excelArgs = {
+      profile,
+      taRows,
+      contingencyRows,
+      totalTaAmount,
+      totalContingencyAmount,
+      billFormat,
+    };
+    const pdfArgs = { ...excelArgs };
+
+    if (format === 'zip') {
+      const xlsxBuffer = await buildExcelBuffer(excelArgs);
+      const pdfBuf = await buildPdfBuffer(pdfArgs);
+      await recordRenderHistory();
+      const zip = new JSZip();
+      zip.file(`${baseName}.xlsx`, Buffer.from(xlsxBuffer));
+      zip.file(`${baseName}.pdf`, pdfBuf);
+      const zipOut = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', `attachment; filename="${baseName}.zip"`);
+      return res.send(zipOut);
+    }
+
     if (format === 'pdf') {
-      const pdf = await buildPdfBuffer({ profile, taRows, contingencyRows, totalTaAmount, totalContingencyAmount });
+      const pdf = await buildPdfBuffer(pdfArgs);
       await recordRenderHistory();
       res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', 'attachment; filename="TA_Bill.pdf"');
+      res.setHeader('Content-Disposition', `attachment; filename="${baseName}.pdf"`);
       return res.send(pdf);
     }
 
-    const xlsxBuffer = await buildExcelBuffer({ profile, taRows, contingencyRows, totalTaAmount, totalContingencyAmount });
+    const xlsxBuffer = await buildExcelBuffer(excelArgs);
     await recordRenderHistory();
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('Content-Disposition', 'attachment; filename="TA_Bill.xlsx"');
+    res.setHeader('Content-Disposition', `attachment; filename="${baseName}.xlsx"`);
     return res.send(Buffer.from(xlsxBuffer));
   } catch (error: any) {
     console.error("Error rendering TA:", error);

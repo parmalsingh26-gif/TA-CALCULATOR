@@ -19,7 +19,7 @@ export default function History() {
   const exportMenuRef = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
 
-  const downloadStoredBill = async (billId: string, employeeName: string, format: 'xlsx' | 'pdf') => {
+  const downloadStoredBill = async (billId: string, employeeName: string, format: 'xlsx' | 'pdf' | 'zip') => {
     if (!auth.currentUser) {
       toast.error('Please sign in again');
       return;
@@ -39,12 +39,15 @@ export default function History() {
       const a = document.createElement('a');
       a.href = url;
       const base = (employeeName || 'TA_Bill').replace(/\s+/g, '_');
-      a.download = `TA_Bill_${base}.${format === 'pdf' ? 'pdf' : 'xlsx'}`;
+      const ext = format === 'pdf' ? 'pdf' : format === 'zip' ? 'zip' : 'xlsx';
+      a.download = `TA_Bill_${base}.${ext}`;
       document.body.appendChild(a);
       a.click();
       URL.revokeObjectURL(url);
       document.body.removeChild(a);
-      toast.success(format === 'pdf' ? 'PDF downloaded' : 'Excel downloaded');
+      toast.success(
+        format === 'pdf' ? 'PDF downloaded' : format === 'zip' ? 'ZIP downloaded' : 'Excel downloaded'
+      );
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : 'Download failed');
     } finally {
@@ -513,6 +516,15 @@ export default function History() {
                             >
                               <FileText size={18} />
                               {downloadingId === `${bill.id}-pdf` ? '…' : 'PDF again'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={downloadingId !== null}
+                              onClick={() => downloadStoredBill(bill.id, bill.employeeName, 'zip')}
+                              className="inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-sm font-medium px-4 py-2.5 transition-colors shadow-sm"
+                            >
+                              <Download size={18} />
+                              {downloadingId === `${bill.id}-zip` ? '…' : 'ZIP (Excel+PDF)'}
                             </button>
                           </>
                         ) : (
