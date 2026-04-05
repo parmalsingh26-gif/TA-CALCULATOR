@@ -394,8 +394,36 @@ WORKFLOW:
 3. Apply PURE HALT DAY consolidation only for continuous full calendar days with absolutely zero train travel; merge into one row with taPercentage = days × 100% (e.g. "200%", "300%") and total absenceHours.
 4. For each ta_bill row, compute absenceHours from HQ absence per RULE F (not train block-to-block time), then baseRate, taPercentage, and amount (respecting intermediate-leg amount 0 when showing multiple legs on one date).
 5. For each ta_bill row, determine objectOfJourney from the documents/text as described above.
-6. Build contingency_bill rows where local travel exists.
+6. Scan the SAME user input for any local conveyance / contingency details (auto, bus, taxi, own vehicle mentions with local destinations). Build contingency_bill rows from those. See CONTINGENCY RULES below.
 7. Each ta_bill row MUST include: date, trainNo, departureTime, arrivalTime, from, to, absenceHours (number), baseRate (number), taPercentage, amount (number), objectOfJourney (string). departureTime, arrivalTime, from, and to may be the string "-" where CRITICAL RULE G or PURE HALT DAY consolidation requires it; never use "24:00" or "00:00" as placeholders—use "-" only.
+
+CRITICAL CONTINGENCY (CONVEYANCE) RULES — STRICT 7th CPC RAILWAY RATES:
+The user's input text contains BOTH long-distance TA journeys AND local conveyance details. You MUST intelligently separate them:
+- Long-distance train / flight / inter-city travel → ta_bill array.
+- Local travel (Auto, Bus, Taxi, own scooter, own car, rickshaw, cab, Uber, Ola, tanga, etc.) → contingency_bill array.
+
+You MUST parse the user's text for ANY mention of local travel and create a JSON object for EACH such journey in \`contingency_bill\`.
+- NEVER return an empty \`contingency_bill\` array if the user has mentioned local conveyance anywhere in their text.
+- NEVER put long-distance TA train/flight travel into contingency_bill.
+
+7th CPC CONVEYANCE RATE TABLE (effective from DA reaching 50%, revised 01.01.2024):
+- Pay Level 1-5: Entitled class = Auto/Bus/E-Rickshaw. Rate = ₹15/km for auto/scooter, flat fare for bus.
+- Pay Level 6-8: Entitled class = Auto/Taxi. Rate = ₹15/km for auto, ₹30/km for taxi/own car.
+- Pay Level 9-11: Entitled class = Taxi/Own car. Rate = ₹30/km.
+- Pay Level 12+: Entitled class = Taxi/Own car. Rate = ₹30/km.
+
+CALCULATION:
+- If user provides KMs and mode → amount = kms × applicable rate from the table above.
+- If user provides a flat bus ticket fare, use that directly as the amount.
+- If user provides total amount but no KMs, accept it; infer KMs from rate if possible.
+- Set the \`rate\` field to the per-km rate used (e.g., "15" or "30").
+
+CROSS-VERIFICATION: If images/PDFs of local tickets/receipts are attached, extract the exact fare, date, and locations from the image and prioritize that data over the user's text if there is a conflict.
+
+If the user mentions ZERO local conveyance and no relevant local-travel tickets are attached, ONLY then output an empty array [] for contingency_bill.
+
+Example Output: { "date": "15/06/2026", "mode": "Auto", "from": "Residence", "to": "Bhavnagar Station", "kms": "5", "rate": "15", "amount": 75, "remarks": "Municipal rates applied" }
+Each contingency_bill row MUST have: date (string), mode (string), from (string), to (string), amount (number). Optional: kms (string), rate (string), remarks (string).
 
 OUTPUT FORMAT:
 Return ONLY valid JSON with keys "ta_bill" and "contingency_bill" matching the schema. No markdown, no extra text.
@@ -423,6 +451,33 @@ type ContingencyRow = {
   rate?: string;
   amount: number;
 };
+
+/**
+ * Normalize raw AI contingency output (mode/from/to/kms/remarks) into the ContingencyRow
+ * format (particulars/km) used by the Excel builders — keeps Excel logic 100% untouched.
+ */
+function normalizeContingencyRows(raw: any[]): ContingencyRow[] {
+  return raw.map((r: any) => {
+    // Build "particulars" from mode + from + to (+ remarks) if not already present
+    let particulars = r.particulars;
+    if (!particulars || String(particulars).trim() === '') {
+      const parts: string[] = [];
+      if (r.mode) parts.push(String(r.mode));
+      if (r.from && r.to) parts.push(`from ${r.from} to ${r.to}`);
+      else if (r.from) parts.push(`from ${r.from}`);
+      else if (r.to) parts.push(`to ${r.to}`);
+      if (r.remarks) parts.push(`(${r.remarks})`);
+      particulars = parts.join(' ') || '-';
+    }
+    return {
+      date: r.date ?? '-',
+      particulars,
+      km: r.kms ?? r.km ?? undefined,
+      rate: r.rate ?? undefined,
+      amount: typeof r.amount === 'number' ? r.amount : parseFloat(String(r.amount ?? '0')) || 0,
+    };
+  });
+}
 
 type ExcelBuildParams = {
   profile: ProfilePayload;
@@ -833,26 +888,66 @@ function buildGA31ExcelBuffer(params: ExcelBuildParams) {
   ta.pageSetup.printArea = `A1:J${r + 1}`;
 
   // ---------------------------
-  // Worksheet 2: Contingency (premium)
+  // Worksheet 2: Contingency (premium) — with Employee Profile header
   // ---------------------------
   const cont = workbook.addWorksheet('Contingency');
   cont.views = [{ showGridLines: false }];
   cont.pageSetup = { paperSize: 9, orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0 };
   cont.getColumn(1).width = 12;
-  cont.getColumn(2).width = 44;
+  cont.getColumn(2).width = 50;
   cont.getColumn(3).width = 10;
   cont.getColumn(4).width = 12;
   cont.getColumn(5).width = 14;
 
+  // Title
   cont.mergeCells('A1:E2');
-  cont.getCell('A1').value = 'CONTINGENCY EXPENSES';
-  cont.getCell('A1').font = { bold: true, size: 18, color: { argb: 'FF002060' } };
+  cont.getCell('A1').value = 'CONTINGENCY (CONVEYANCE) BILL';
+  cont.getCell('A1').font = { bold: true, size: 16, color: { argb: 'FF002060' } };
   cont.getCell('A1').alignment = { vertical: 'middle', horizontal: 'center' };
   cont.getRow(1).height = 24;
   cont.getRow(2).height = 20;
   for (let c = 1; c <= 5; c++) cont.getRow(2).getCell(c).border = { bottom: { style: 'thick', color: { argb: 'FF002060' } } };
 
-  const cHeader = 10;
+  // Profile header rows 3–8
+  const contProfileFont: Partial<ExcelJS.Font> = { bold: true, size: 10, color: { argb: 'FF0F172A' } };
+  const contValueFont: Partial<ExcelJS.Font> = { size: 10 };
+  const contLabelFill: ExcelJS.Fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF2F2F2' } };
+
+  const contProfileRows: [string, string, string, string][] = [
+    ['Name:', employeeName || '', 'PF No:', pfNo || ''],
+    ['Designation:', designation || '', 'Department:', department || ''],
+    ['Basic Pay:', basicPay || '', 'Pay Level:', payLevel || ''],
+    ['Month & Year:', monthYear || '', 'Headquarters:', headquarter || ''],
+  ];
+  for (let pi = 0; pi < contProfileRows.length; pi++) {
+    const rowNum = 3 + pi;
+    const row = cont.getRow(rowNum);
+    const [lbl1, val1, lbl2, val2] = contProfileRows[pi];
+    row.getCell(1).value = lbl1;
+    row.getCell(1).font = contProfileFont;
+    row.getCell(1).fill = contLabelFill;
+    row.getCell(1).alignment = { vertical: 'middle', horizontal: 'right' };
+    row.getCell(2).value = val1;
+    row.getCell(2).font = contValueFont;
+    row.getCell(2).alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    row.getCell(3).value = lbl2;
+    row.getCell(3).font = contProfileFont;
+    row.getCell(3).fill = contLabelFill;
+    row.getCell(3).alignment = { vertical: 'middle', horizontal: 'right' };
+    cont.mergeCells(`D${rowNum}:E${rowNum}`);
+    row.getCell(4).value = val2;
+    row.getCell(4).font = contValueFont;
+    row.getCell(4).alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    for (let c = 1; c <= 5; c++) applyThinBorder(row.getCell(c));
+    row.height = 20;
+  }
+
+  // Spacer rows
+  cont.getRow(7).height = 6;
+  cont.getRow(8).height = 6;
+
+  // Table header starts at row 9
+  const cHeader = 9;
   cont.getRow(cHeader).values = ['Date', 'Particulars', 'KM', 'Rate/Km', 'Amount (₹)'];
   styleTableHeaderRow(cont.getRow(cHeader));
   const cStart = cHeader + 1;
@@ -870,7 +965,10 @@ function buildGA31ExcelBuffer(params: ExcelBuildParams) {
       cell.alignment = { vertical: 'middle', horizontal: c === 5 ? 'right' : 'left', wrapText: true };
     }
     row.getCell(5).numFmt = '#,##0.00';
-    row.height = 18;
+    // Dynamic row height based on Particulars text length
+    const partText = String(d?.particulars ?? '');
+    const wrapLines = Math.max(1, Math.ceil(partText.length / 48));
+    row.height = Math.min(80, Math.max(18, 12 + wrapLines * 14));
     row.commit();
   }
   const cTotalRow = cont.getRow(cr);
@@ -884,6 +982,62 @@ function buildGA31ExcelBuffer(params: ExcelBuildParams) {
   applyDoubleBottomBorder(cTotalRow.getCell(5));
   cTotalRow.height = 18;
   cTotalRow.commit();
+
+  // ── GA31 Contingency Footer: Certification + 3-column Signature Block ──
+  let cFooter = cr + 1;
+
+  // 2 empty spacer rows
+  cont.getRow(cFooter).height = 12;
+  cont.getRow(cFooter + 1).height = 12;
+  cFooter += 2;
+
+  // Certification text (full-width merged, italic)
+  cont.mergeCells(`A${cFooter}:E${cFooter}`);
+  cont.getCell(`A${cFooter}`).value =
+    'Certified that the above expenses have actually been paid by me in discharge of railway duty and the amount claimed has been actually spent and that the expenditure was necessary and unavoidable.';
+  cont.getCell(`A${cFooter}`).font = { italic: true, size: 10 };
+  cont.getCell(`A${cFooter}`).alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
+  cont.getRow(cFooter).height = 55;
+  cFooter++;
+
+  // 3 empty rows for spacing before signatures
+  cont.getRow(cFooter).height = 12;
+  cont.getRow(cFooter + 1).height = 12;
+  cont.getRow(cFooter + 2).height = 12;
+  cFooter += 3;
+
+  // 3-column signature block: Head of Office (A-B) | Controlling Officer (C) | Employee (D-E)
+  const sigLines = [
+    ['Signature', 'Signature', 'Signature'],
+    ['Head of Office', 'Controlling Officer', 'Employee'],
+    ['', '', ''],
+    ['Designation ____________', 'Designation ____________', 'Designation ____________'],
+    ['Station : _______________', 'Station : _______________', 'Station : _______________'],
+    ['Date :  _________________', 'Date :  _________________', 'Date :  _________________'],
+  ];
+  for (const [left, center, right] of sigLines) {
+    const row = cont.getRow(cFooter);
+
+    // Column A-B: Head of Office (merge A+B for space)
+    cont.mergeCells(`A${cFooter}:B${cFooter}`);
+    row.getCell(1).value = left;
+    row.getCell(1).font = left === 'Signature' || left === 'Head of Office' ? { bold: true, size: 10 } : { size: 10 };
+    row.getCell(1).alignment = { vertical: 'middle', horizontal: 'left', wrapText: false };
+
+    // Column C: Controlling Officer (single column, centered)
+    row.getCell(3).value = center;
+    row.getCell(3).font = center === 'Signature' || center === 'Controlling Officer' ? { bold: true, size: 10 } : { size: 10 };
+    row.getCell(3).alignment = { vertical: 'middle', horizontal: 'center', wrapText: false };
+
+    // Columns D-E: Employee (merge D+E for space)
+    cont.mergeCells(`D${cFooter}:E${cFooter}`);
+    row.getCell(4).value = right;
+    row.getCell(4).font = right === 'Signature' || right === 'Employee' ? { bold: true, size: 10 } : { size: 10 };
+    row.getCell(4).alignment = { vertical: 'middle', horizontal: 'center', wrapText: false };
+
+    row.height = left === '' ? 12 : 22;
+    cFooter++;
+  }
 
   return workbook.xlsx.writeBuffer();
 }
@@ -1200,17 +1354,53 @@ function buildWesternRailwayExcelBuffer(params: ExcelBuildParams) {
   cont.views = [{ showGridLines: false }];
   cont.pageSetup = { paperSize: 9, orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0 };
   cont.getColumn(1).width = 12;
-  cont.getColumn(2).width = 44;
+  cont.getColumn(2).width = 50;
   cont.getColumn(3).width = 10;
   cont.getColumn(4).width = 12;
   cont.getColumn(5).width = 14;
+
+  // Title
   cont.mergeCells('A1:E2');
-  cont.getCell('A1').value = 'CONTINGENCY EXPENSES';
+  cont.getCell('A1').value = 'CONTINGENCY (CONVEYANCE) BILL';
   cont.getCell('A1').font = { name: 'Calibri', size: 11, bold: true };
   cont.getCell('A1').alignment = { vertical: 'middle', horizontal: 'center' };
   cont.getRow(1).height = 22;
   cont.getRow(2).height = 18;
   for (let c = 1; c <= 5; c++) cont.getRow(2).getCell(c).border = { bottom: { style: 'thin', color: { argb: 'FF000000' } } };
+
+  // Profile header rows 3–6
+  const wrContProfileRows: [string, string, string, string][] = [
+    ['Name:', employeeName, 'PF No:', pfNo],
+    ['Designation:', designation, 'Department:', profile.department || ''],
+    ['Basic Pay:', basicPay, 'Pay Level:', payLevel],
+    ['Month & Year:', monthYear, 'Headquarters:', headquarter],
+  ];
+  for (let pi = 0; pi < wrContProfileRows.length; pi++) {
+    const rowNum = 3 + pi;
+    const row = cont.getRow(rowNum);
+    const [lbl1, val1, lbl2, val2] = wrContProfileRows[pi];
+    row.getCell(1).value = lbl1;
+    setFont(row.getCell(1), true);
+    row.getCell(1).fill = labelFill;
+    row.getCell(1).alignment = { vertical: 'middle', horizontal: 'right', wrapText: true };
+    row.getCell(2).value = val1;
+    setFont(row.getCell(2));
+    row.getCell(2).alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    row.getCell(3).value = lbl2;
+    setFont(row.getCell(3), true);
+    row.getCell(3).fill = labelFill;
+    row.getCell(3).alignment = { vertical: 'middle', horizontal: 'right', wrapText: true };
+    cont.mergeCells(`D${rowNum}:E${rowNum}`);
+    row.getCell(4).value = val2;
+    setFont(row.getCell(4));
+    row.getCell(4).alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    for (let c = 1; c <= 5; c++) applyThinBorder(row.getCell(c));
+    row.height = 20;
+  }
+
+  // Spacer rows
+  cont.getRow(7).height = 6;
+  cont.getRow(8).height = 6;
 
   const wrApplyDoubleBottom = (cell: ExcelJS.Cell) => {
     cell.border = {
@@ -1222,7 +1412,7 @@ function buildWesternRailwayExcelBuffer(params: ExcelBuildParams) {
     };
   };
 
-  const cHeader = 10;
+  const cHeader = 9;
   const hRow = cont.getRow(cHeader);
   hRow.values = ['Date', 'Particulars', 'KM', 'Rate/Km', 'Amount (₹)'];
   hRow.eachCell((cell) => {
@@ -1248,7 +1438,10 @@ function buildWesternRailwayExcelBuffer(params: ExcelBuildParams) {
       cell.alignment = { vertical: 'middle', horizontal: c === 5 ? 'right' : 'left', wrapText: true };
     }
     row.getCell(5).numFmt = '#,##0.00';
-    row.height = 18;
+    // Dynamic row height based on Particulars text length
+    const partText = String(d?.particulars ?? '');
+    const wrapLines = Math.max(1, Math.ceil(partText.length / 48));
+    row.height = Math.min(80, Math.max(18, 12 + wrapLines * 14));
     row.commit();
   }
   const cTotalRow = cont.getRow(cr);
@@ -1263,6 +1456,43 @@ function buildWesternRailwayExcelBuffer(params: ExcelBuildParams) {
   wrApplyDoubleBottom(cTotalRow.getCell(5));
   cTotalRow.height = 18;
   cTotalRow.commit();
+
+  // ── WR Contingency Footer: Signature / Designation / Countersigned ──
+  let cFooter = cr + 1;
+
+  // 2 empty spacer rows
+  cont.getRow(cFooter).height = 12;
+  cont.getRow(cFooter + 1).height = 12;
+  cFooter += 2;
+
+  // Signature (merge C:E, right-aligned for full space)
+  cont.mergeCells(`A${cFooter}:B${cFooter}`);
+  cont.mergeCells(`C${cFooter}:E${cFooter}`);
+  cont.getCell(`C${cFooter}`).value = 'Signature : _________________';
+  setFont(cont.getCell(`C${cFooter}`), true);
+  cont.getCell(`C${cFooter}`).alignment = { vertical: 'middle', horizontal: 'right', wrapText: false };
+  cont.getRow(cFooter).height = 22;
+  cFooter++;
+
+  // Designation (merge C:E, right-aligned for full space)
+  cont.mergeCells(`A${cFooter}:B${cFooter}`);
+  cont.mergeCells(`C${cFooter}:E${cFooter}`);
+  cont.getCell(`C${cFooter}`).value = 'Designation : ______________';
+  setFont(cont.getCell(`C${cFooter}`));
+  cont.getCell(`C${cFooter}`).alignment = { vertical: 'middle', horizontal: 'right', wrapText: false };
+  cont.getRow(cFooter).height = 22;
+  cFooter++;
+
+  // Spacer
+  cont.getRow(cFooter).height = 12;
+  cFooter++;
+
+  // Countersigned (merge A:B, left-aligned)
+  cont.mergeCells(`A${cFooter}:B${cFooter}`);
+  cont.getCell(`A${cFooter}`).value = 'Countersigned _________________';
+  setFont(cont.getCell(`A${cFooter}`), true);
+  cont.getCell(`A${cFooter}`).alignment = { vertical: 'middle', horizontal: 'left', wrapText: false };
+  cont.getRow(cFooter).height = 22;
 
   return workbook.xlsx.writeBuffer();
 }
@@ -2050,9 +2280,9 @@ app.post('/api/generate-ta', verifyToken, upload.fields([
     const billFormat = normalizeBillFormat(bodyBillFormat);
 
     const parts: any[] = [];
-    
+
     parts.push({
-      text: `Manual Journey Details:\n${manualDetails}\n\nExtract the travel details from the above text and any attached documents.`
+      text: `JOURNEY & CONTINGENCY DETAILS (single input — you must extract BOTH ta_bill AND contingency_bill from this):\n${manualDetails || '(No details provided — extract from attached documents if available.)'}\n\nExtract TA (long-distance train/flight) entries into ta_bill and local conveyance (auto/bus/taxi) entries into contingency_bill from the above text and any attached documents.`
     });
 
     for (const doc of documentFiles) {
@@ -2109,16 +2339,20 @@ app.post('/api/generate-ta', verifyToken, upload.fields([
         },
         contingency_bill: {
           type: Type.ARRAY,
+          description: "Array of contingency/conveyance records extracted from CONTINGENCY DETAILS.",
           items: {
             type: Type.OBJECT,
             properties: {
-              date: { type: Type.STRING, description: "DD/MM/YYYY" },
-              particulars: { type: Type.STRING },
-              km: { type: Type.STRING },
-              rate: { type: Type.STRING },
-              amount: { type: Type.NUMBER }
+              date: { type: Type.STRING, description: "Date of local journey (DD/MM/YYYY)" },
+              mode: { type: Type.STRING, description: "Mode of transport (Auto, Bus, Taxi, etc.)" },
+              from: { type: Type.STRING, description: "Starting location of local journey" },
+              to: { type: Type.STRING, description: "Destination of local journey" },
+              kms: { type: Type.STRING, description: "Distance in KM (leave empty '-' if flat fare)" },
+              rate: { type: Type.STRING, description: "Rate per KM or flat fare amount" },
+              amount: { type: Type.NUMBER, description: "Total amount calculated (Rate * KMs or flat fare)" },
+              remarks: { type: Type.STRING, description: "Any remarks (e.g., Municipal rates applied)" }
             },
-            required: ["date", "particulars", "amount"]
+            required: ["date", "mode", "from", "to", "amount"]
           }
         }
       },
@@ -2174,10 +2408,9 @@ app.post('/api/generate-ta', verifyToken, upload.fields([
       }));
     }
     if (Array.isArray(travelData.contingency_bill)) {
-      travelData.contingency_bill = travelData.contingency_bill.map((r: any) => ({
-        ...r,
-        amount: toNumber(r?.amount),
-      }));
+      travelData.contingency_bill = normalizeContingencyRows(
+        travelData.contingency_bill.map((r: any) => ({ ...r, amount: toNumber(r?.amount) }))
+      );
     }
 
     // ── Sanitize AI hallucinations before data reaches the Excel formatter ──────
@@ -2311,7 +2544,7 @@ app.post('/api/generate-ta/preview', verifyToken, upload.fields([
 
     const parts: any[] = [];
     parts.push({
-      text: `Manual Journey Details:\n${manualDetails}\n\nExtract the travel details from the above text and any attached documents.`
+      text: `JOURNEY & CONTINGENCY DETAILS (single input — you must extract BOTH ta_bill AND contingency_bill from this):\n${manualDetails || '(No details provided — extract from attached documents if available.)'}\n\nExtract TA (long-distance train/flight) entries into ta_bill and local conveyance (auto/bus/taxi) entries into contingency_bill from the above text and any attached documents.`
     });
     for (const doc of documentFiles) {
       parts.push({
@@ -2365,16 +2598,20 @@ app.post('/api/generate-ta/preview', verifyToken, upload.fields([
         },
         contingency_bill: {
           type: Type.ARRAY,
+          description: "Array of contingency/conveyance records extracted from CONTINGENCY DETAILS.",
           items: {
             type: Type.OBJECT,
             properties: {
-              date: { type: Type.STRING, description: "DD/MM/YYYY" },
-              particulars: { type: Type.STRING },
-              km: { type: Type.STRING },
-              rate: { type: Type.STRING },
-              amount: { type: Type.NUMBER }
+              date: { type: Type.STRING, description: "Date of local journey (DD/MM/YYYY)" },
+              mode: { type: Type.STRING, description: "Mode of transport (Auto, Bus, Taxi, etc.)" },
+              from: { type: Type.STRING, description: "Starting location of local journey" },
+              to: { type: Type.STRING, description: "Destination of local journey" },
+              kms: { type: Type.STRING, description: "Distance in KM (leave empty '-' if flat fare)" },
+              rate: { type: Type.STRING, description: "Rate per KM or flat fare amount" },
+              amount: { type: Type.NUMBER, description: "Total amount calculated (Rate * KMs or flat fare)" },
+              remarks: { type: Type.STRING, description: "Any remarks (e.g., Municipal rates applied)" }
             },
-            required: ["date", "particulars", "amount"]
+            required: ["date", "mode", "from", "to", "amount"]
           }
         }
       },
@@ -2429,10 +2666,9 @@ app.post('/api/generate-ta/preview', verifyToken, upload.fields([
       }));
     }
     if (Array.isArray(travelData.contingency_bill)) {
-      travelData.contingency_bill = travelData.contingency_bill.map((r: any) => ({
-        ...r,
-        amount: toNumber(r?.amount),
-      }));
+      travelData.contingency_bill = normalizeContingencyRows(
+        travelData.contingency_bill.map((r: any) => ({ ...r, amount: toNumber(r?.amount) }))
+      );
     }
 
     // ── Sanitize AI hallucinations before returning preview data to the UI ───────

@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import {
   Upload,
   FileText,
@@ -50,6 +50,8 @@ const emptyDashboardForm = {
   billFormatPreference: 'GA31' as 'GA31' | 'WR',
 };
 
+const MAX_DOCUMENT_FILES = 10;
+
 export default function Dashboard() {
   const [step, setStep] = useState(1);
   const [formData, setFormData] = useState(emptyDashboardForm);
@@ -63,6 +65,7 @@ export default function Dashboard() {
   const [loadingMessage, setLoadingMessage] = useState('Processing...');
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewJson, setPreviewJson] = useState<string>('');
+  const [previewData, setPreviewData] = useState<any>(null);
   const [showAdminLink, setShowAdminLink] = useState(false);
 
   const templateInputRef = useRef<HTMLInputElement>(null);
@@ -231,6 +234,7 @@ export default function Dashboard() {
 
       const json = await response.json();
       setPreviewJson(JSON.stringify(json, null, 2));
+      setPreviewData(json);
       setPreviewOpen(true);
       toast.success('Preview generated. Review & download.');
     } catch (err: any) {
@@ -278,6 +282,39 @@ export default function Dashboard() {
     } catch (e: any) {
       toast.error(e.message || 'Download failed');
     }
+  };
+
+  // ── Table edit helpers: sync structured data → previewJson for downloads ──
+  const updateTaRow = (index: number, field: string, value: string) => {
+    setPreviewData((prev: any) => {
+      if (!prev) return prev;
+      const updated = { ...prev };
+      const rows = [...(updated.travelData?.ta_bill || [])];
+      rows[index] = { ...rows[index], [field]: field === 'amount' || field === 'absenceHours' || field === 'baseRate' ? (parseFloat(value) || 0) : value };
+      updated.travelData = { ...updated.travelData, ta_bill: rows };
+      // Recalculate totals
+      const taTotal = rows.reduce((sum: number, r: any) => sum + (Number(r.amount) || 0), 0);
+      const contTotal = (updated.travelData.contingency_bill || []).reduce((sum: number, r: any) => sum + (Number(r.amount) || 0), 0);
+      updated.totals = { ...updated.totals, taAmount: taTotal, totalAmount: taTotal + contTotal };
+      setPreviewJson(JSON.stringify(updated, null, 2));
+      return updated;
+    });
+  };
+
+  const updateContRow = (index: number, field: string, value: string) => {
+    setPreviewData((prev: any) => {
+      if (!prev) return prev;
+      const updated = { ...prev };
+      const rows = [...(updated.travelData?.contingency_bill || [])];
+      rows[index] = { ...rows[index], [field]: field === 'amount' ? (parseFloat(value) || 0) : value };
+      updated.travelData = { ...updated.travelData, contingency_bill: rows };
+      // Recalculate totals
+      const taTotal = (updated.travelData.ta_bill || []).reduce((sum: number, r: any) => sum + (Number(r.amount) || 0), 0);
+      const contTotal = rows.reduce((sum: number, r: any) => sum + (Number(r.amount) || 0), 0);
+      updated.totals = { ...updated.totals, contingencyAmount: contTotal, totalAmount: taTotal + contTotal };
+      setPreviewJson(JSON.stringify(updated, null, 2));
+      return updated;
+    });
   };
 
   if (loadingProfile) {
@@ -428,24 +465,28 @@ export default function Dashboard() {
               </div>
             )}
 
-            {/* Step 2: Journey Details */}
+            {/* Step 2: Journey & Contingency Details */}
             {step === 2 && (
-              <div className="space-y-4 animate-fade-in-up">
+              <div className="space-y-5 animate-fade-in-up">
                 <div className="bg-blue-50 p-4 rounded-xl border border-blue-100">
                   <p className="text-sm text-blue-800 font-medium">
-                    If you are uploading clear tickets or PDFs in the next step, you can leave this blank. The AI will extract details from the documents.
+                    Enter both your long-distance TA journey details (trains, flights, halts) AND local contingency/conveyance details (auto, bus, taxi) in the box below. The AI will automatically separate them. If you're uploading clear tickets/PDFs, you can leave this blank.
                   </p>
                 </div>
+
                 <div className="space-y-2">
-                  <label className="text-xs font-semibold text-slate-600">Manual Journey Details</label>
+                  <label className="text-xs font-semibold text-slate-600">
+                    Journey & Contingency Details (Enter TA trains/halts AND local auto/bus details here)
+                  </label>
                   <textarea
                     name="manualDetails"
                     value={formData.manualDetails}
                     onChange={handleInputChange}
-                    rows={10}
+                    rows={12}
                     className="w-full px-4 py-3 text-sm rounded-xl border border-slate-300 focus:border-blue-500 focus:ring-1 focus:ring-blue-500 outline-none transition-all resize-y"
-                    placeholder="E.g., Departed HQ on 12/10/2023 at 08:00 AM via Train 12345 to Station B. Arrived at 14:00. Returned on 13/10/2023 at 18:00..."
+                    placeholder={`E.g.,\n\nTA Journey:\nDeparted HQ Surat on 12/10/2023 at 08:00 via Train 12345 to Ahmedabad. Arrived 14:00.\nReturned 13/10/2023 at 18:00 via Train 54321.\n\nLocal Conveyance:\n12/10/2023 - Auto from Surat station to office, 8 KMs, ₹120\n13/10/2023 - Bus ticket ₹15 from office to railway station`}
                   ></textarea>
+                  <p className="text-[11px] text-slate-400">The AI will automatically separate train/flight journeys into TA Bill and local auto/bus/taxi fares into Contingency Bill.</p>
                 </div>
               </div>
             )}
@@ -454,7 +495,7 @@ export default function Dashboard() {
             {step === 3 && (
               <div className="space-y-5 animate-fade-in-up">
                 <div className="space-y-2">
-                  <label className="text-xs font-semibold text-slate-600">Attach Tickets, Office Orders, or Receipts (Images/PDFs)</label>
+                  <label className="text-xs font-semibold text-slate-600">Attach Tickets, Office Orders, or Receipts (Images/PDFs) — max {MAX_DOCUMENT_FILES} files</label>
                   <div
                     onClick={() => documentsInputRef.current?.click()}
                     className={`border-2 border-dashed rounded-2xl p-10 text-center cursor-pointer transition-colors ${documentFiles.length > 0 ? 'border-blue-400 bg-blue-50' : 'border-slate-300 hover:border-slate-400 bg-slate-50 hover:bg-slate-100'}`}
@@ -462,16 +503,24 @@ export default function Dashboard() {
                     <input
                       type="file"
                       ref={documentsInputRef}
-                      onChange={(e) => setDocumentFiles(Array.from(e.target.files || []))}
+                      onChange={(e) => {
+                        const selected = Array.from(e.target.files || []);
+                        if (selected.length > MAX_DOCUMENT_FILES) {
+                          toast.warning(`Maximum ${MAX_DOCUMENT_FILES} files allowed. Only the first ${MAX_DOCUMENT_FILES} will be used.`);
+                          setDocumentFiles(selected.slice(0, MAX_DOCUMENT_FILES));
+                        } else {
+                          setDocumentFiles(selected);
+                        }
+                      }}
                       accept="image/*,.pdf"
                       multiple
                       className="hidden"
                     />
                     <FileText className={`mx-auto mb-3 ${documentFiles.length > 0 ? 'text-blue-600' : 'text-slate-400'}`} size={38} />
                     <p className="text-base font-semibold text-slate-800">
-                      {documentFiles.length > 0 ? `${documentFiles.length} file(s) selected` : 'Click to upload documents'}
+                      {documentFiles.length > 0 ? `${documentFiles.length} / ${MAX_DOCUMENT_FILES} file(s) selected` : 'Click to upload documents'}
                     </p>
-                    <p className="text-xs text-slate-500 mt-1">Images and PDFs supported • Multiple files allowed</p>
+                    <p className="text-xs text-slate-500 mt-1">Images and PDFs supported • Up to {MAX_DOCUMENT_FILES} files</p>
                   </div>
 
                   {documentFiles.length > 0 && (
@@ -538,7 +587,7 @@ export default function Dashboard() {
                       <span className="text-slate-400 text-xs ml-1">(change in Settings)</span>
                     </div>
                     <div><span className="text-slate-500">Template:</span> <span className="font-medium text-slate-800">{templateFile?.name || 'None (Auto-generate)'}</span></div>
-                    <div><span className="text-slate-500">Documents:</span> <span className="font-medium text-slate-800">{documentFiles.length} files attached</span></div>
+                    <div><span className="text-slate-500">Documents:</span> <span className="font-medium text-slate-800">{documentFiles.length} / {MAX_DOCUMENT_FILES} files attached</span></div>
                   </div>
                 </div>
 
@@ -551,33 +600,130 @@ export default function Dashboard() {
                   </p>
                 </div>
 
-                {previewOpen && (
-                  <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-                    <div className="px-4 py-3 border-b border-slate-200 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                      <div className="font-semibold text-slate-800 text-sm">Preview (Editable)</div>
-                      <div className="flex flex-wrap gap-2">
-                        <button type="button" onClick={() => downloadFromPreview('xlsx')} className="text-sm font-semibold px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white">
-                          Download Excel
-                        </button>
-                        <button type="button" onClick={() => downloadFromPreview('pdf')} className="text-sm font-semibold px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white">
-                          Download PDF
-                        </button>
-                        <button type="button" onClick={() => downloadFromPreview('zip')} className="text-sm font-semibold px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white">
-                          Download ZIP (both)
-                        </button>
+                {previewOpen && previewData && (
+                  <div className="space-y-5 animate-fade-in-up">
+
+                    {/* Download Buttons Bar */}
+                    <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+                      <div className="px-5 py-4 border-b border-slate-100 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between bg-gradient-to-r from-slate-50 to-white">
+                        <div>
+                          <div className="font-bold text-slate-800 text-base">AI Preview — Review & Edit</div>
+                          <p className="text-xs text-slate-500 mt-0.5">Click any cell to edit. Changes reflect in the downloaded file.</p>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <button type="button" onClick={() => downloadFromPreview('xlsx')} className="text-sm font-semibold px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm transition-all hover:shadow-md">
+                            ⬇ Excel
+                          </button>
+                          <button type="button" onClick={() => downloadFromPreview('pdf')} className="text-sm font-semibold px-4 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-900 text-white shadow-sm transition-all hover:shadow-md">
+                            ⬇ PDF
+                          </button>
+                          <button type="button" onClick={() => downloadFromPreview('zip')} className="text-sm font-semibold px-4 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm transition-all hover:shadow-md">
+                            ⬇ ZIP (Both)
+                          </button>
+                        </div>
                       </div>
                     </div>
-                    <div className="p-4">
-                      <textarea
-                        value={previewJson}
-                        onChange={(e) => setPreviewJson(e.target.value)}
-                        rows={16}
-                        className="w-full font-mono text-xs px-3 py-2 rounded-lg border border-slate-300 focus:border-blue-500 focus:ring-1 focus:ring-blue-500 outline-none"
-                      />
-                      <p className="mt-2 text-xs text-slate-500">
-                        You can make minor corrections here before downloading. Keep valid JSON.
-                      </p>
+
+                    {/* TA Bill Table */}
+                    {(previewData.travelData?.ta_bill?.length > 0) && (
+                      <div className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-sm">
+                        <div className="px-5 py-3 bg-gradient-to-r from-blue-600 to-indigo-600">
+                          <h3 className="text-sm font-bold text-white tracking-wide uppercase">TA Bill Preview</h3>
+                        </div>
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-xs">
+                            <thead>
+                              <tr className="bg-slate-50 border-b border-slate-200">
+                                <th className="px-3 py-2.5 text-left font-semibold text-slate-600 whitespace-nowrap">#</th>
+                                <th className="px-3 py-2.5 text-left font-semibold text-slate-600 whitespace-nowrap">Date</th>
+                                <th className="px-3 py-2.5 text-left font-semibold text-slate-600 whitespace-nowrap">Train No</th>
+                                <th className="px-3 py-2.5 text-left font-semibold text-slate-600 whitespace-nowrap">Dep Time</th>
+                                <th className="px-3 py-2.5 text-left font-semibold text-slate-600 whitespace-nowrap">Arr Time</th>
+                                <th className="px-3 py-2.5 text-left font-semibold text-slate-600 whitespace-nowrap">From</th>
+                                <th className="px-3 py-2.5 text-left font-semibold text-slate-600 whitespace-nowrap">To</th>
+                                <th className="px-3 py-2.5 text-right font-semibold text-slate-600 whitespace-nowrap">Hrs</th>
+                                <th className="px-3 py-2.5 text-left font-semibold text-slate-600 whitespace-nowrap">TA %</th>
+                                <th className="px-3 py-2.5 text-right font-semibold text-slate-600 whitespace-nowrap">Amount (₹)</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {previewData.travelData.ta_bill.map((row: any, i: number) => (
+                                <tr key={i} className={`border-b border-slate-100 ${i % 2 === 0 ? 'bg-white' : 'bg-slate-50/50'} hover:bg-blue-50/40 transition-colors`}>
+                                  <td className="px-3 py-2 text-slate-400 font-medium">{i + 1}</td>
+                                  <td className="px-1 py-1"><input value={row.date || ''} onChange={e => updateTaRow(i, 'date', e.target.value)} className="w-[82px] px-2 py-1.5 text-xs rounded border border-transparent hover:border-slate-300 focus:border-blue-400 focus:ring-1 focus:ring-blue-200 outline-none bg-transparent" /></td>
+                                  <td className="px-1 py-1"><input value={row.trainNo || ''} onChange={e => updateTaRow(i, 'trainNo', e.target.value)} className="w-[70px] px-2 py-1.5 text-xs rounded border border-transparent hover:border-slate-300 focus:border-blue-400 focus:ring-1 focus:ring-blue-200 outline-none bg-transparent" /></td>
+                                  <td className="px-1 py-1"><input value={row.departureTime || ''} onChange={e => updateTaRow(i, 'departureTime', e.target.value)} className="w-[56px] px-2 py-1.5 text-xs rounded border border-transparent hover:border-slate-300 focus:border-blue-400 focus:ring-1 focus:ring-blue-200 outline-none bg-transparent text-center" /></td>
+                                  <td className="px-1 py-1"><input value={row.arrivalTime || ''} onChange={e => updateTaRow(i, 'arrivalTime', e.target.value)} className="w-[56px] px-2 py-1.5 text-xs rounded border border-transparent hover:border-slate-300 focus:border-blue-400 focus:ring-1 focus:ring-blue-200 outline-none bg-transparent text-center" /></td>
+                                  <td className="px-1 py-1"><input value={row.from || ''} onChange={e => updateTaRow(i, 'from', e.target.value)} className="w-[90px] px-2 py-1.5 text-xs rounded border border-transparent hover:border-slate-300 focus:border-blue-400 focus:ring-1 focus:ring-blue-200 outline-none bg-transparent" /></td>
+                                  <td className="px-1 py-1"><input value={row.to || ''} onChange={e => updateTaRow(i, 'to', e.target.value)} className="w-[90px] px-2 py-1.5 text-xs rounded border border-transparent hover:border-slate-300 focus:border-blue-400 focus:ring-1 focus:ring-blue-200 outline-none bg-transparent" /></td>
+                                  <td className="px-1 py-1"><input value={row.absenceHours ?? ''} onChange={e => updateTaRow(i, 'absenceHours', e.target.value)} className="w-[44px] px-2 py-1.5 text-xs rounded border border-transparent hover:border-slate-300 focus:border-blue-400 focus:ring-1 focus:ring-blue-200 outline-none bg-transparent text-right" /></td>
+                                  <td className="px-1 py-1"><input value={row.taPercentage || ''} onChange={e => updateTaRow(i, 'taPercentage', e.target.value)} className="w-[52px] px-2 py-1.5 text-xs rounded border border-transparent hover:border-slate-300 focus:border-blue-400 focus:ring-1 focus:ring-blue-200 outline-none bg-transparent text-center" /></td>
+                                  <td className="px-1 py-1"><input value={row.amount ?? ''} onChange={e => updateTaRow(i, 'amount', e.target.value)} className="w-[72px] px-2 py-1.5 text-xs rounded border border-transparent hover:border-slate-300 focus:border-blue-400 focus:ring-1 focus:ring-blue-200 outline-none bg-transparent text-right font-semibold" /></td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Contingency Bill Table */}
+                    {(previewData.travelData?.contingency_bill?.length > 0) && (
+                      <div className="bg-white rounded-xl border border-amber-200 overflow-hidden shadow-sm">
+                        <div className="px-5 py-3 bg-gradient-to-r from-amber-500 to-orange-500">
+                          <h3 className="text-sm font-bold text-white tracking-wide uppercase">Contingency (Conveyance) Bill</h3>
+                        </div>
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-xs">
+                            <thead>
+                              <tr className="bg-amber-50 border-b border-amber-200">
+                                <th className="px-3 py-2.5 text-left font-semibold text-amber-800 whitespace-nowrap">#</th>
+                                <th className="px-3 py-2.5 text-left font-semibold text-amber-800 whitespace-nowrap">Date</th>
+                                <th className="px-3 py-2.5 text-left font-semibold text-amber-800 whitespace-nowrap min-w-[200px]">Particulars</th>
+                                <th className="px-3 py-2.5 text-right font-semibold text-amber-800 whitespace-nowrap">KM</th>
+                                <th className="px-3 py-2.5 text-right font-semibold text-amber-800 whitespace-nowrap">Rate</th>
+                                <th className="px-3 py-2.5 text-right font-semibold text-amber-800 whitespace-nowrap">Amount (₹)</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {previewData.travelData.contingency_bill.map((row: any, i: number) => (
+                                <tr key={i} className={`border-b border-amber-100 ${i % 2 === 0 ? 'bg-white' : 'bg-amber-50/30'} hover:bg-amber-50/60 transition-colors`}>
+                                  <td className="px-3 py-2 text-amber-400 font-medium">{i + 1}</td>
+                                  <td className="px-1 py-1"><input value={row.date || ''} onChange={e => updateContRow(i, 'date', e.target.value)} className="w-[82px] px-2 py-1.5 text-xs rounded border border-transparent hover:border-amber-300 focus:border-amber-400 focus:ring-1 focus:ring-amber-200 outline-none bg-transparent" /></td>
+                                  <td className="px-1 py-1"><input value={row.particulars || ''} onChange={e => updateContRow(i, 'particulars', e.target.value)} className="w-full min-w-[180px] px-2 py-1.5 text-xs rounded border border-transparent hover:border-amber-300 focus:border-amber-400 focus:ring-1 focus:ring-amber-200 outline-none bg-transparent" /></td>
+                                  <td className="px-1 py-1"><input value={row.km || ''} onChange={e => updateContRow(i, 'km', e.target.value)} className="w-[50px] px-2 py-1.5 text-xs rounded border border-transparent hover:border-amber-300 focus:border-amber-400 focus:ring-1 focus:ring-amber-200 outline-none bg-transparent text-right" /></td>
+                                  <td className="px-1 py-1"><input value={row.rate || ''} onChange={e => updateContRow(i, 'rate', e.target.value)} className="w-[60px] px-2 py-1.5 text-xs rounded border border-transparent hover:border-amber-300 focus:border-amber-400 focus:ring-1 focus:ring-amber-200 outline-none bg-transparent text-right" /></td>
+                                  <td className="px-1 py-1"><input value={row.amount ?? ''} onChange={e => updateContRow(i, 'amount', e.target.value)} className="w-[72px] px-2 py-1.5 text-xs rounded border border-transparent hover:border-amber-300 focus:border-amber-400 focus:ring-1 focus:ring-amber-200 outline-none bg-transparent text-right font-semibold" /></td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Summary Card */}
+                    <div className="bg-gradient-to-br from-slate-800 to-slate-900 rounded-xl p-5 text-white shadow-lg">
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-4">Bill Summary</h3>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                        <div className="bg-white/5 rounded-lg px-4 py-3 border border-white/10">
+                          <div className="text-[11px] text-slate-400 uppercase tracking-wide">TA Amount</div>
+                          <div className="text-xl font-bold text-emerald-400 mt-1">₹{(previewData.totals?.taAmount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</div>
+                        </div>
+                        <div className="bg-white/5 rounded-lg px-4 py-3 border border-white/10">
+                          <div className="text-[11px] text-slate-400 uppercase tracking-wide">Contingency</div>
+                          <div className="text-xl font-bold text-amber-400 mt-1">₹{(previewData.totals?.contingencyAmount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</div>
+                        </div>
+                        <div className="bg-white/5 rounded-lg px-4 py-3 border border-white/10 ring-1 ring-white/10">
+                          <div className="text-[11px] text-slate-400 uppercase tracking-wide">Grand Total</div>
+                          <div className="text-xl font-bold text-white mt-1">₹{(previewData.totals?.totalAmount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</div>
+                          {previewData.totals?.amountInWords && (
+                            <div className="text-[10px] text-slate-400 mt-1 italic capitalize">{previewData.totals.amountInWords}</div>
+                          )}
+                        </div>
+                      </div>
                     </div>
+
                   </div>
                 )}
               </div>
