@@ -14,6 +14,8 @@ const UserSchema = new mongoose.Schema(
     passNo: { type: String, default: '' },
     headquarter: { type: String, default: '' },
     appointmentDate: { type: String, default: '' },
+    billUnit: { type: String, default: '' },
+    billFormatPreference: { type: String, enum: ['GA31', 'WR'], default: 'GA31' },
   },
   { timestamps: true }
 );

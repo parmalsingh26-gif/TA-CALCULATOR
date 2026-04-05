@@ -36,6 +36,7 @@ const state = {
     passNo: "",
     headquarter: "",
     appointmentDate: "",
+    billFormatPreference: "GA31",
   },
   wizard: {
     step: 1,
@@ -98,6 +99,7 @@ async function loadProfile() {
       passNo: data.passNo || "",
       headquarter: data.headquarter || "",
       appointmentDate: data.appointmentDate || "",
+      billFormatPreference: data.billFormatPreference === "WR" ? "WR" : "GA31",
     };
   }
 }
@@ -121,6 +123,7 @@ async function saveProfile() {
       passNo: state.profile.passNo || "",
       headquarter: state.profile.headquarter || "",
       appointmentDate: state.profile.appointmentDate || "",
+      billFormatPreference: state.profile.billFormatPreference === "WR" ? "WR" : "GA31",
     }),
   });
   if (!res.ok) {
@@ -192,6 +195,10 @@ async function submitGenerate() {
     fd.append("headquarter", state.profile.headquarter || "");
     fd.append("monthYear", state.wizard.monthYear);
     fd.append("manualDetails", state.wizard.manualDetails);
+    fd.append(
+      "billFormat",
+      state.profile.billFormatPreference === "WR" ? "WR" : "GA31"
+    );
 
     // Optional template
     if (state.wizard.templateFile) {
@@ -260,6 +267,13 @@ function openProfileModal() {
         ${field("T.No.", "ticketNo", p.ticketNo)}
         ${field("Pass No./UPN No.", "passNo", p.passNo)}
         ${field("Headquarter", "headquarter", p.headquarter)}
+        <label class="block sm:col-span-2">
+          <span class="text-xs font-semibold text-slate-700">Choose Bill Print Format</span>
+          <select id="pf_billFormatPreference" class="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-200">
+            <option value="GA31" ${p.billFormatPreference === "WR" ? "" : "selected"}>Standard Form (G.A. 31)</option>
+            <option value="WR" ${p.billFormatPreference === "WR" ? "selected" : ""}>Western Railway Format</option>
+          </select>
+        </label>
       </div>
       <p class="mt-3 text-xs text-slate-500">
         Saved to your account on the server (MongoDB).
@@ -287,6 +301,10 @@ function openProfileModal() {
         ticketNo: get("ticketNo"),
         passNo: get("passNo"),
         headquarter: get("headquarter"),
+        billFormatPreference:
+          document.getElementById("pf_billFormatPreference")?.value === "WR"
+            ? "WR"
+            : "GA31",
       };
     },
   }).then(async (result) => {
@@ -506,6 +524,10 @@ function renderDashboard() {
             ${kv("PF No", p.pfNo)}
             ${kv("Ticket/Pass No", p.ticketNo)}
             ${kv("Headquarter", p.headquarter)}
+            ${kv(
+              "Bill format",
+              p.billFormatPreference === "WR" ? "Western Railway" : "Standard (G.A. 31)"
+            )}
             ${kv("Template", w.templateFile ? w.templateFile.name : "None (auto-generate)")}
             ${kv("Documents", `${(w.documents || []).length} file(s)`)}
           </div>
@@ -699,8 +721,10 @@ onAuthStateChanged(auth, async (user) => {
       department: "",
       pfNo: "",
       ticketNo: "",
+      passNo: "",
       headquarter: "",
       appointmentDate: "",
+      billFormatPreference: "GA31",
     };
     state.wizard = {
       step: 1,

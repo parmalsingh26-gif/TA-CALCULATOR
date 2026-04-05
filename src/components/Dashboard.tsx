@@ -46,6 +46,8 @@ const emptyDashboardForm = {
   headquarter: '',
   monthYear: '',
   manualDetails: '',
+  billUnit: '',
+  billFormatPreference: 'GA31' as 'GA31' | 'WR',
 };
 
 export default function Dashboard() {
@@ -86,7 +88,12 @@ export default function Dashboard() {
         if (settingsRes.ok) {
           const data = await settingsRes.json();
           if (data && typeof data === 'object' && !cancelled) {
-            setFormData({ ...emptyDashboardForm, ...data });
+            setFormData({
+              ...emptyDashboardForm,
+              ...data,
+              billUnit: typeof data.billUnit === 'string' ? data.billUnit : '',
+              billFormatPreference: data.billFormatPreference === 'WR' ? 'WR' : 'GA31',
+            });
           }
         } else if (!cancelled) {
           toast.error('Failed to load profile data');
@@ -195,7 +202,11 @@ export default function Dashboard() {
     setLoadingMessage('Generating preview...');
 
     const data = new FormData();
-    Object.entries(formData).forEach(([key, value]) => data.append(key, value as string));
+    Object.entries(formData).forEach(([key, value]) => {
+      if (key === 'billFormatPreference') return;
+      data.append(key, value as string);
+    });
+    data.append('billFormat', formData.billFormatPreference === 'WR' ? 'WR' : 'GA31');
     documentFiles.forEach(file => data.append('documents', file));
 
     try {
@@ -229,18 +240,25 @@ export default function Dashboard() {
     }
   };
 
-  const downloadFromPreview = async (format: 'xlsx' | 'pdf') => {
+  const downloadFromPreview = async (format: 'xlsx' | 'pdf' | 'zip') => {
     if (!auth.currentUser) return;
     try {
       const token = await auth.currentUser.getIdToken();
       const parsed = JSON.parse(previewJson);
+      const billFormat = formData.billFormatPreference === 'WR' ? 'WR' : 'GA31';
+      const baseProf = (parsed.profile || {}) as Record<string, unknown>;
+      const profile = {
+        ...baseProf,
+        billFormatPreference: billFormat,
+        ...(formData.billUnit?.trim() ? { billUnit: formData.billUnit.trim() } : {}),
+      };
       const response = await fetch('/api/generate-ta/render', {
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${token}`,
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ ...parsed, format })
+        body: JSON.stringify({ ...parsed, profile, format, billFormat })
       });
       if (!response.ok) {
         const errData = await response.json().catch(() => ({}));
@@ -250,12 +268,13 @@ export default function Dashboard() {
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `TA_Bill_${formData.employeeName.replace(/\s+/g, '_') || 'Generated'}.${format}`;
+      const ext = format === 'zip' ? 'zip' : format;
+      a.download = `TA_Bill_${formData.employeeName.replace(/\s+/g, '_') || 'Generated'}.${ext}`;
       document.body.appendChild(a);
       a.click();
       window.URL.revokeObjectURL(url);
       document.body.removeChild(a);
-      toast.success(`Downloaded ${format.toUpperCase()}`);
+      toast.success(format === 'zip' ? 'Downloaded ZIP (Excel + PDF)' : `Downloaded ${format.toUpperCase()}`);
     } catch (e: any) {
       toast.error(e.message || 'Download failed');
     }
@@ -511,6 +530,13 @@ export default function Dashboard() {
                     <div><span className="text-slate-500">Basic Pay:</span> <span className="font-medium text-slate-800">₹{formData.basicPay}</span></div>
                     <div><span className="text-slate-500">Pay Level:</span> <span className="font-medium text-slate-800">{formData.payLevel}</span></div>
                     <div><span className="text-slate-500">Month/Year:</span> <span className="font-medium text-slate-800">{formData.monthYear}</span></div>
+                    <div>
+                      <span className="text-slate-500">Bill format:</span>{' '}
+                      <span className="font-medium text-slate-800">
+                        {formData.billFormatPreference === 'WR' ? 'Western Railway' : 'Standard (G.A. 31)'}
+                      </span>
+                      <span className="text-slate-400 text-xs ml-1">(change in Settings)</span>
+                    </div>
                     <div><span className="text-slate-500">Template:</span> <span className="font-medium text-slate-800">{templateFile?.name || 'None (Auto-generate)'}</span></div>
                     <div><span className="text-slate-500">Documents:</span> <span className="font-medium text-slate-800">{documentFiles.length} files attached</span></div>
                   </div>
@@ -527,14 +553,17 @@ export default function Dashboard() {
 
                 {previewOpen && (
                   <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-                    <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
+                    <div className="px-4 py-3 border-b border-slate-200 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                       <div className="font-semibold text-slate-800 text-sm">Preview (Editable)</div>
-                      <div className="flex gap-2">
+                      <div className="flex flex-wrap gap-2">
                         <button type="button" onClick={() => downloadFromPreview('xlsx')} className="text-sm font-semibold px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white">
                           Download Excel
                         </button>
                         <button type="button" onClick={() => downloadFromPreview('pdf')} className="text-sm font-semibold px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white">
                           Download PDF
+                        </button>
+                        <button type="button" onClick={() => downloadFromPreview('zip')} className="text-sm font-semibold px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white">
+                          Download ZIP (both)
                         </button>
                       </div>
                     </div>
