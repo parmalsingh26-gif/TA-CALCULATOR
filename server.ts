@@ -444,7 +444,7 @@ function buildExcelBuffer(params: {
   ta.getCell('J2').font = { bold: true };
   ta.getCell('J2').alignment = { horizontal: 'right', vertical: 'middle' };
 
-  // Title row 3 — both lines in one merged cell (no extra row; row 4+ stay fixed)
+  // Title row 3 — both lines in one merged cell; row 4 = combined intro, row 5 = profile grid, row 7 = table header
   ta.mergeCells('A3:J3');
   ta.getCell('A3').value =
     'यात्रा-भत्ता विवरण TRAVELLING ALLOWANCE JOURNAL\nकिन नियमों से शासित RULES BY WHICH GOVERNED';
@@ -452,60 +452,63 @@ function buildExcelBuffer(params: {
   ta.getCell('A3').alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
   ta.getRow(3).height = 44;
 
-  // Rows 4–5: bilingual paragraphs (full width A–J to match table)
-  for (const rr of [4, 5]) {
-    ta.mergeCells(`A${rr}:J${rr}`);
-    const c = ta.getCell(`A${rr}`);
-    c.alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
-    c.font = { size: 11 };
+  // Row 4: former rows 4 + 5 + 7 combined (branch / journal / designation) — one merged cell, wrap, tall enough to show all text
+  const introParagraphs = [
+    `${department || ''} शाखा Branch ${headquarter || ''} मंडल/जिले का सदर मुकाम Division/District Headquarters at ${headquarter || ''}`,
+    `काम का विवरण जिसके लिए Journal of duties performed by श्री. ${employeeName || ''} (PF No. ${pfNo || ''}) T.No.-${ticketNo || ''} ने for ${monthYear || ''} मे भत्ता मांगा है is claimed.`,
+    `पदनाम Designation- ${designation || ''} , नियुक्ति की तारीख Date of Appointment ${appointmentDate || ''}`,
+  ];
+  const combinedIntro = introParagraphs.join('\n\n');
+  ta.mergeCells('A4:J4');
+  ta.getCell('A4').value = combinedIntro;
+  ta.getCell('A4').font = { size: 11 };
+  ta.getCell('A4').alignment = { vertical: 'top', horizontal: 'left', wrapText: true };
+  const colWidthSum = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].reduce(
+    (s, i) => s + Number(ta.getColumn(i).width ?? 10),
+    0
+  );
+  // Slightly conservative (smaller divisor) so Devanagari + long names don’t clip in Excel/Numbers.
+  const approxCharsPerWrappedRow = Math.max(44, Math.floor(colWidthSum * 4.65));
+  let introWrappedLines = 0;
+  for (const para of introParagraphs) {
+    introWrappedLines += Math.max(1, Math.ceil(para.length / approxCharsPerWrappedRow));
   }
-  ta.getCell('A4').value = `${department || ''} शाखा Branch ${headquarter || ''} मंडल/जिले का सदर मुकाम Division/District Headquarters at ${headquarter || ''}`;
-  ta.getCell('A5').value = `काम का विवरण जिसके लिए Journal of duties performed by श्री. ${employeeName || ''} (PF No. ${pfNo || ''}) T.No.-${ticketNo || ''} ने for ${monthYear || ''} मे भत्ता मांगा है is claimed.`;
-  ta.getRow(4).height = 45;
-  ta.getRow(5).height = 45;
+  introWrappedLines += Math.max(0, introParagraphs.length - 1);
+  ta.getRow(4).height = Math.min(400, Math.max(110, Math.round(22 + introWrappedLines * 16)));
 
-  // Rows 6–7: profile grid — T.No., Pass/UPN, PF No., Basic Pay, Pay Level, Designation/Appointment
-  // Row 6 labels: A–D T.No./Pass; E–F PF No.; G–H Basic Pay; I–J Pay Level
-  ta.getCell('A6').value = 'T.No.';
-  styleProfileLabel(ta.getCell('A6'));
-  ta.getCell('C6').value = 'Pass No./UPN No.';
-  styleProfileLabel(ta.getCell('C6'));
-  ta.getCell('E6').value = 'PF No.';
-  styleProfileLabel(ta.getCell('E6'));
-  ta.getCell('G6').value = 'Basic Pay:';
-  styleProfileLabel(ta.getCell('G6'));
-  ta.getCell('I6').value = 'Pay Level:';
-  styleProfileLabel(ta.getCell('I6'));
-  // Row 6 values
-  ta.getCell('B6').value = ticketNo ?? '';
-  styleProfileValue(ta.getCell('B6'));
-  ta.getCell('D6').value = passNo ?? '';
-  styleProfileValue(ta.getCell('D6'));
-  ta.getCell('F6').value = pfNo ?? '';
-  styleProfileValue(ta.getCell('F6'));
-  ta.getCell('H6').value = basicPay ?? '';
-  styleProfileValue(ta.getCell('H6'));
-  ta.getCell('J6').value = payLevel ?? '';
-  styleProfileValue(ta.getCell('J6'));
-  ta.getRow(6).height = 24;
+  // Row 5: profile grid (was row 6) — T.No., Pass/UPN, PF No., Basic Pay, Pay Level
+  ta.getCell('A5').value = 'T.No.';
+  styleProfileLabel(ta.getCell('A5'));
+  ta.getCell('C5').value = 'Pass No./UPN No.';
+  styleProfileLabel(ta.getCell('C5'));
+  ta.getCell('E5').value = 'PF No.';
+  styleProfileLabel(ta.getCell('E5'));
+  ta.getCell('G5').value = 'Basic Pay:';
+  styleProfileLabel(ta.getCell('G5'));
+  ta.getCell('I5').value = 'Pay Level:';
+  styleProfileLabel(ta.getCell('I5'));
+  ta.getCell('B5').value = ticketNo ?? '';
+  styleProfileValue(ta.getCell('B5'));
+  ta.getCell('D5').value = passNo ?? '';
+  styleProfileValue(ta.getCell('D5'));
+  ta.getCell('F5').value = pfNo ?? '';
+  styleProfileValue(ta.getCell('F5'));
+  ta.getCell('H5').value = basicPay ?? '';
+  styleProfileValue(ta.getCell('H5'));
+  ta.getCell('J5').value = payLevel ?? '';
+  styleProfileValue(ta.getCell('J5'));
+  ta.getRow(5).height = 24;
 
-  // Row 7: designation / appointment (bilingual line inside bordered profile block)
-  ta.mergeCells('A7:J7');
-  ta.getCell('A7').value = `पदनाम Designation- ${designation || ''} , नियुक्ति की तारीख Date of Appointment ${appointmentDate || ''}`;
-  ta.getCell('A7').alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
-  ta.getCell('A7').font = { size: 11 };
-  ta.getRow(7).height = 26;
-
-  // Thin border around entire profile block A4:J7 (matches columns A–J with data table)
-  for (let r = 4; r <= 7; r++) {
+  // Thin border around profile block A4:J5 (matches columns A–J with data table)
+  for (let r = 4; r <= 5; r++) {
     for (let c = 1; c <= 10; c++) {
       applyThinBorder(ta.getRow(r).getCell(c));
     }
   }
 
-  // Spacer then table header row 9
-  ta.getRow(8).height = 6;
-  const headerRowIndex = 9;
+  // Spacer then table header (row was 9 before intro merge; now 7)
+  ta.getRow(6).height = 6;
+  const headerRowIndex = 7;
   ta.getRow(headerRowIndex).values = [
     'Date',
     'Train/Bus No',
@@ -576,20 +579,18 @@ function buildExcelBuffer(params: {
   ta.getCell(`A${wordsRowIndex}`).alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
   ta.getRow(wordsRowIndex).height = 18;
 
-  // Thin borders on declaration / spacer / note rows, columns A–I only (column J left open for journey text alignment)
+  // Thin borders on merged certification / NOTE rows (A–I; column J stays visually open on those legacy rows).
   const applyRowBorderAthroughI = (rowNum: number) => {
     for (let c = 1; c <= 9; c++) applyThinBorder(ta.getRow(rowNum).getCell(c));
   };
 
-  /** Only column I — vertical seam beside journey column (rows align with typical sheet rows 15,18–20,22–23). */
-  const applyColumnIBorderOnly = (rowNum: number) => {
-    applyThinBorder(ta.getRow(rowNum).getCell(9));
-  };
-
   // Declaration block + signatures + NOTE (same as in-route)
+  // Spacer directly under "Total Amount in Words" — merge full width so no internal vertical lines.
+  const spacerBelowWordsRow = wordsRowIndex + 1;
+  ta.mergeCells(`A${spacerBelowWordsRow}:J${spacerBelowWordsRow}`);
+  ta.getRow(spacerBelowWordsRow).height = 10;
+
   let r = wordsRowIndex + 2;
-  applyRowBorderAthroughI(wordsRowIndex + 1);
-  applyColumnIBorderOnly(wordsRowIndex + 1);
   ta.mergeCells(`A${r}:J${r}`);
   ta.getCell(`A${r}`).value =
     'मैं प्रमाणित करता हूँ कि उपर्युक्त कर्मचारी बिल में दिए गए समय के लिए रेलवे के काम से सदर मुकाम स्टेशन से बाहर गया था। उसने रेल/स्टीमर/सड़क/हवाई जहाज में जो यात्रा की है उसके लिए उसे सरकारी स्थानीय निधि से मुक्त टिकट दिया गया/नहीं दिया गया, मुफ्त सवारी दी गयी/नहीं दी गयी।';
@@ -606,12 +607,13 @@ function buildExcelBuffer(params: {
 
   applyRowBorderAthroughI(r);
   applyRowBorderAthroughI(r + 1);
-  applyRowBorderAthroughI(r + 2);
-  applyRowBorderAthroughI(r + 3);
-  applyRowBorderAthroughI(r + 4); // third blank row before signature row
-  applyColumnIBorderOnly(wordsRowIndex + 4);
-  applyColumnIBorderOnly(wordsRowIndex + 5);
-  applyColumnIBorderOnly(wordsRowIndex + 6);
+  // Three blank rows under certification — full-width merges, no column grid (clean space for signatures).
+  ta.mergeCells(`A${r + 2}:J${r + 2}`);
+  ta.mergeCells(`A${r + 3}:J${r + 3}`);
+  ta.mergeCells(`A${r + 4}:J${r + 4}`);
+  ta.getRow(r + 2).height = 12;
+  ta.getRow(r + 3).height = 12;
+  ta.getRow(r + 4).height = 12;
 
   // Signature grid after 3 blank rows: A–C | D–F | G–I | J (claiming TA only in col J)
   r = r + 1 + 4;
@@ -643,8 +645,11 @@ function buildExcelBuffer(params: {
   applyOuterBorderMedium(ta, 'J', r, 'J', r);
 
   const signatureRowIndex = r;
-  applyColumnIBorderOnly(signatureRowIndex + 1);
-  applyColumnIBorderOnly(signatureRowIndex + 2);
+  // Two blank rows under signature labels — merged A:J, no vertical dividers.
+  ta.mergeCells(`A${signatureRowIndex + 1}:J${signatureRowIndex + 1}`);
+  ta.mergeCells(`A${signatureRowIndex + 2}:J${signatureRowIndex + 2}`);
+  ta.getRow(signatureRowIndex + 1).height = 14;
+  ta.getRow(signatureRowIndex + 2).height = 14;
 
   // NOTE block after 2 blank rows
   r = r + 3;
@@ -661,8 +666,6 @@ function buildExcelBuffer(params: {
   ta.getCell(`A${r + 1}`).alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
   ta.getCell(`A${r + 1}`).font = { italic: true, size: 10 };
   ta.getRow(r + 1).height = 45;
-  applyRowBorderAthroughI(signatureRowIndex + 1);
-  applyRowBorderAthroughI(signatureRowIndex + 2);
   applyRowBorderAthroughI(r);
   applyRowBorderAthroughI(r + 1);
   // Ensure the print/PDF area always includes the full signature + note section even when
