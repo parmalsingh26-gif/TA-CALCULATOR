@@ -115,6 +115,95 @@ function normalizeBillFormat(v: unknown): BillFormat {
   return v === 'WR' ? 'WR' : 'GA31';
 }
 
+/**
+ * sanitizeTaBillRows — "Perfect Sanitizer" — Programmatic post-processing fix for Gemini AI hallucinations.
+ *
+ * KEY IMPROVEMENT over previous version:
+ *  - "Night Stay @ Jodhpur" जैसे real station names अब नहीं उड़ेंगे।
+ *  - Halt rows में original `from` station name PRESERVE होता है।
+ *  - सिर्फ तब "Night Stay / Leave" inject होता है जब `from` पहले से blank/"-" हो।
+ *  - trainNo भी sanitize होता है।
+ *  - Leave / CL / Sick keywords भी detect होते हैं।
+ *
+ * Called in BOTH /api/generate-ta and /api/generate-ta/preview after numeric normalization.
+ */
+function sanitizeTaBillRows(rows: any[]): any[] {
+
+  // Convert bad AI outputs to proper Dash "-"
+  const fixDash = (val: any): any => {
+    if (!val) return '-';
+    const str = String(val).trim().toLowerCase();
+    if (
+      str === '00:00' ||
+      str === '24:00' ||
+      str === '0:00'  ||
+      str === '_'     ||
+      str === 'none'  ||
+      str === 'n/a'   ||
+      str === 'na'    ||
+      str.includes('outstation')
+    ) {
+      return '-';
+    }
+    return val; // preserve original value (e.g. "Night Stay @ Jodhpur")
+  };
+
+  return rows.map((row: any) => {
+    const cleanRow = { ...row };
+
+    // ── Step 1: Clean standard columns ──────────────────────────────────────
+    cleanRow.departureTime = fixDash(cleanRow.departureTime);
+    cleanRow.arrivalTime   = fixDash(cleanRow.arrivalTime);
+    cleanRow.to            = fixDash(cleanRow.to);
+    cleanRow.trainNo       = fixDash(cleanRow.trainNo);
+
+    // ── Step 2: Safely clean `from` WITHOUT deleting Night Stay names ────────
+    // Only blank it if it is a generic AI placeholder — never if it has a real name.
+    if (cleanRow.from) {
+      const fromStr = String(cleanRow.from).trim().toLowerCase();
+      if (fromStr === '_' || fromStr === 'none' || fromStr.includes('outstation')) {
+        cleanRow.from = '-';
+      }
+      // Note: "Night Stay @ Jodhpur" passes through untouched ✅
+    } else {
+      cleanRow.from = '-';
+    }
+
+    // ── Step 3: Halt / High-Percentage / Leave Force Rule ───────────────────
+    // Detect halt/leave rows by taPercentage OR by keywords in `from`.
+    const ta        = String(cleanRow.taPercentage ?? '');
+    const fromLower = String(cleanRow.from).toLowerCase();
+
+    const isHaltPct = (
+      ta.includes('200') || ta.includes('300') || ta.includes('400') ||
+      ta.includes('500') || ta.includes('600')
+    );
+    const isHaltKeyword = (
+      fromLower.includes('stay')  ||
+      fromLower.includes('leave') ||
+      fromLower.includes(' cl')   ||   // Casual Leave (word boundary)
+      fromLower.includes('sick')
+    );
+
+    if (isHaltPct || isHaltKeyword) {
+      // Force journey columns to "-" — no train ran on a halt/leave day.
+      cleanRow.departureTime = '-';
+      cleanRow.arrivalTime   = '-';
+      cleanRow.to            = '-';
+      cleanRow.trainNo       = '-';
+
+      // SMART from-field logic:
+      // → If AI already wrote a meaningful station (e.g. "Night Stay @ Jodhpur") → KEEP IT.
+      // → If AI left it blank / gave a placeholder "-" → inject a sensible fallback.
+      if (cleanRow.from === '-') {
+        cleanRow.from = 'Night Stay / Leave';
+      }
+    }
+
+    return cleanRow;
+  });
+}
+
 type ProfilePayload = {
   employeeName?: string;
   basicPay?: string;
@@ -188,7 +277,7 @@ USER PROFILE:
 
 YOUR RESPONSIBILITY (do not offload math to the user):
 - The user supplies times, dates, stations, and narrative; YOU must infer/compute total absence hours per calendar day from HQ, choose the correct DA tier, choose the correct daily Base Rate from Pay Level, compute each row's amount, and set taPercentage accordingly.
-- Never leave amounts or absence hours for the user to calculate. Every ta_bill row must have numeric absenceHours, baseRate, amount, and a taPercentage string. Normally use one of: "0%", "25%", "30%", "50%", "70%", "100%" matching the rules. ONLY when applying CRITICAL RULE H (continuous night stay / outstation halt with NO travel on those full calendar days), you may use "200%", "300%", "600%", etc., as specified there—never for any day that includes travel.
+- Never leave amounts or absence hours for the user to calculate. Every ta_bill row must have numeric absenceHours, baseRate, amount, and a taPercentage string. Normally use one of: "0%", "25%", "30%", "50%", "70%", "100%" matching the rules. ONLY when applying the PURE HALT DAY rule (full calendar days with absolutely zero train travel, consolidated), you may use "200%", "300%", etc.—never for any date that includes train travel.
 
 1. DAILY ALLOWANCE — 100% BASE RATE (from Pay Level only for TA math):
 Use the user's Pay Level: ${pl}.
@@ -206,9 +295,46 @@ TA is calculated strictly per CALENDAR DAY (00:00 to 24:00).
 - Total Absence 6 to 12 hours in a day = 70% of the Base Rate.
 - Total Absence > 12 hours in a day = 100% of the Base Rate.
 
-RULE A - MULTIPLE JOURNEYS ON SAME DATE (MAX 100% CAP):
-If there are multiple journeys/trains on the SAME calendar date, AGGREGATE the total hours away from HQ.
-CRITICAL: The MAXIMUM TA for any single calendar date involving travel is 100%. NEVER add percentages to exceed 100% for a single day of travel. Show journey legs if needed, but only the last leg of that date carries the full day's TA amount (0 on intermediate legs), or combine them logically.
+   CRITICAL ALGORITHM - DAY CLASSIFICATION & PERCENTAGE CAPPING:
+   Evaluate EVERY calendar date in the journey and classify it strictly as either a [TRAVEL DAY] or a [PURE HALT DAY]. A date CANNOT be both.
+
+   CONDITION 1: [TRAVEL DAY]
+   Definition: ANY date where the user boards a train, is on a train, or alights from a train.
+   - You MUST create separate rows for each journey leg on this date.
+   - SPLIT midnight crossings using the "-" (DASH) string.
+   - The TOTAL combined TA for this entire calendar date CANNOT exceed 100%.
+   - Place "0%" for all intermediate legs. Place the FINAL daily TA% (30%, 70%, or 100%) ONLY on the LAST chronological row of that date.
+
+   CONDITION 2: [PURE HALT DAY] (THE ONLY EXCEPTION FOR >100%)
+   Definition: A date where the user is at an outstation for the FULL 24 hours (00:00 to 24:00) with ABSOLUTELY ZERO train travel.
+   - ONLY for these specific continuous non-travel dates, apply consolidation.
+   - Combine the dates (e.g., "11.04.2026 to 13.04.2026").
+   - Set departureTime: "-", arrivalTime: "-", from: "Night Stay/Work @ [Station]", to: "-".
+   - Calculate TA as (Days * 100%). E.g., 2 full days = "200%", 3 days = "300%".
+
+   EXAMPLE AVOIDANCE: Arrived at ADI on 26th, departed ADI on 27th. Both are [TRAVEL DAYS] because train movement happened on both dates. Max 100% each. DO NOT consolidate into "200%".
+
+   CRITICAL FORMATTING RULE - WHEN TO USE DASH ("-") VS ACTUAL TIME:
+   You must intelligently distinguish between a train crossing midnight while in motion vs a train physically departing at midnight.
+
+   SCENARIO 1: MID-JOURNEY MIDNIGHT SPLIT (USE DASH)
+   If the user is ALREADY IN THE TRAIN when the clock strikes 12:00 AM, you MUST split the row and use EXACTLY "-" (DASH) to connect the two days.
+   - Day 1 (Night): { "departureTime": "22:15", "arrivalTime": "-", "from": "Vadodara", "to": "-" }
+   - Day 2 (Morning): { "departureTime": "-", "arrivalTime": "04:30", "from": "-", "to": "ADI" }
+   *NEVER use "00:00" or "24:00" to represent this split.*
+
+   SCENARIO 2: ACTUAL MIDNIGHT BOARDING (USE REAL TIME)
+   If the user physically boards a NEW train at exactly 00:00 or 00:30, DO NOT use a dash. Write the actual time.
+   - Example: { "departureTime": "00:00", "arrivalTime": "05:30", "from": "Surat", "to": "MMCT" }
+
+   SCENARIO 3: PURE HALT DAY / NIGHT STAY / LEAVE (USE DASH)
+   If the user is staying at a station for 24 hours with no train travel, use dashes for times and stations.
+   - Example: { "departureTime": "-", "arrivalTime": "-", "from": "Night Stay @ Vadodara", "to": "-" }
+
+   CRITICAL RULE FOR MIDNIGHT SPLITS (PREVENTING 30% BUG):
+   Whenever a continuous train journey crosses midnight and is split into two rows (e.g., departing at 23:45 on Day 1 and arriving at 04:30 on Day 2), BOTH calendar days MUST receive 100% TA (assuming the user is on a continuous outstation tour).
+   - NEVER calculate 30% or 70% based on fractional hours (like 0.25 hours) for mid-journey split days.
+   - Midnight crossing travel days inside a tour ALWAYS yield 100% for both the departure day row and the arrival day row.
 
 CRITICAL RULE G - ABSOLUTE DASH ('-') FOR MIDNIGHT CROSSING (STRICT OVERRIDE):
 When splitting a continuous overnight journey across two dates, you are STRICTLY FORBIDDEN from using "00:00" or "24:00" for the split times. YOU MUST USE THE EXACT STRING "-".
@@ -243,14 +369,6 @@ If only ONE facility is provided (either "Free Boarding" OR "Free Lodging"), the
 RULE E - LEAVE ON TOUR:
 If the employee mentions being on Casual Leave (CL), Restricted Holiday (RH), Sick Leave, or any other Leave on a specific calendar date during the tour, NO TA (0%) is admissible for that date.
 
-CRITICAL RULE H - CONTINUOUS NIGHT STAY / OUTSTATION HALT (THE ONLY EXCEPTION FOR >100%):
-If the user stays and works at the SAME outstation for multiple FULL calendar days (00:00 to 24:00) with NO travel, consolidate those days.
-- Combine the dates (e.g., "16.08.25 to 17.08.25").
-- Set departureTime: "-", arrivalTime: "-", from: "Night Stay/Work @ [Station Name]", to: "-".
-- Set taPercentage based on days × 100% (e.g., 2 days = "200%", 3 days = "300%", 6 days = "600%").
-- Set absenceHours to the total calculated hours (e.g., 48, 72, 144).
-STRICT LIMIT: NEVER apply >100% for any day involving travel. The >100% rule is ONLY for continuous 24-hour halts (no train/journey on those calendar dates). Do not consolidate a day that has any rail/road journey leg.
-
 CRITICAL RULE F - "ABSENCE FROM HQ" DEFINITION (DO NOT CALCULATE TRAIN DURATION):
 "Absence Hours" is NEVER just the duration of the train journey. It is the TOTAL continuous time the employee is away from their Headquarter (HQ).
 - FIRST DAY OF TOUR: Absence starts from the Departure Time from HQ until 24:00 (Midnight). (e.g., Leave HQ at 17:00. Absence for Day 1 = 17:00 to 24:00 = 7 hours -> 70% TA).
@@ -258,7 +376,7 @@ CRITICAL RULE F - "ABSENCE FROM HQ" DEFINITION (DO NOT CALCULATE TRAIN DURATION)
 - LAST DAY OF TOUR: Absence is from 00:00 until the Arrival Time back at HQ. (e.g., Return HQ at 08:00. Absence for Day 3 = 00:00 to 08:00 = 8 hours -> 70% TA).
 DO NOT SUM TRAIN TRAVEL TIMES. Calculate the absence from the moment they step out of HQ until they return (split by midnight).
 
-amount per row = (Base Rate) × (applicable fraction from tier, including 0.25/0.50 from RULE D, or combined days for CRITICAL RULE H), rounded to rupees (2 decimals in JSON numbers). For RULE A same-day legs, amount is 0 on intermediate legs; only the last leg of that date carries the full day's TA amount. For CRITICAL RULE H consolidated night-stay rows, amount must equal baseRate × (taPercentage numeric / 100) for the consolidated period.
+amount per row = (Base Rate) × (applicable fraction from tier, including 0.25/0.50 from RULE D, or combined days for PURE HALT DAY consolidation), rounded to rupees (2 decimals in JSON numbers). For [TRAVEL DAY] same-date multiple legs, amount is 0 on intermediate legs; only the last leg of that date carries the full day's TA amount. For PURE HALT DAY consolidated rows, amount must equal baseRate × (taPercentage numeric / 100) for the consolidated period.
 
 3. OBJECT OF JOURNEY (OFFICIAL PURPOSE) – DOCUMENT-BASED:
 Read any attached government/office documents (office orders, duty letters, sanction memos, etc.) and the user's textual description to extract the clear official purpose / object of the journey.
@@ -272,12 +390,12 @@ If km missing but money claimed, sanity-check against these rates.
 
 WORKFLOW:
 1. Parse manual journey text and any attached documents.
-2. Build a chronological journey log; split midnight-crossing journeys into separate calendar days with "-" dash formatting per CRITICAL RULE G (never "24:00" or "00:00" in those four fields); aggregate all same-date travel legs into one daily total absence before choosing the tier per RULE A (max 100% per travel day).
-3. Apply CRITICAL RULE H only for continuous night stay / outstation halts with no travel on those dates; merge into one row with taPercentage = days × 100% (e.g. "200%", "600%") and total absenceHours.
+2. Build a chronological journey log; split midnight-crossing journeys into separate calendar days with "-" dash formatting per CRITICAL RULE G (never "24:00" or "00:00" in those four fields); classify each date as [TRAVEL DAY] vs [PURE HALT DAY] per the CRITICAL ALGORITHM—cap [TRAVEL DAY] at 100% total per date with final % only on the last leg of that date.
+3. Apply PURE HALT DAY consolidation only for continuous full calendar days with absolutely zero train travel; merge into one row with taPercentage = days × 100% (e.g. "200%", "300%") and total absenceHours.
 4. For each ta_bill row, compute absenceHours from HQ absence per RULE F (not train block-to-block time), then baseRate, taPercentage, and amount (respecting intermediate-leg amount 0 when showing multiple legs on one date).
 5. For each ta_bill row, determine objectOfJourney from the documents/text as described above.
 6. Build contingency_bill rows where local travel exists.
-7. Each ta_bill row MUST include: date, trainNo, departureTime, arrivalTime, from, to, absenceHours (number), baseRate (number), taPercentage, amount (number), objectOfJourney (string). departureTime, arrivalTime, from, and to may be the string "-" where CRITICAL RULE G or CRITICAL RULE H requires it; never use "24:00" or "00:00" as placeholders—use "-" only.
+7. Each ta_bill row MUST include: date, trainNo, departureTime, arrivalTime, from, to, absenceHours (number), baseRate (number), taPercentage, amount (number), objectOfJourney (string). departureTime, arrivalTime, from, and to may be the string "-" where CRITICAL RULE G or PURE HALT DAY consolidation requires it; never use "24:00" or "00:00" as placeholders—use "-" only.
 
 OUTPUT FORMAT:
 Return ONLY valid JSON with keys "ta_bill" and "contingency_bill" matching the schema. No markdown, no extra text.
@@ -1569,7 +1687,7 @@ app.post('/api/settings', verifyToken, express.json({ limit: '64kb' }), async (r
         billUnit: String(billUnit || '').trim(),
         billFormatPreference,
       },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
+      { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
     );
     res.json({ ok: true });
   } catch (e: any) {
@@ -1956,16 +2074,32 @@ app.post('/api/generate-ta', verifyToken, upload.fields([
             properties: {
               date: { type: Type.STRING, description: "DD/MM/YYYY" },
               trainNo: { type: Type.STRING },
-              departureTime: { type: Type.STRING, description: "HH:MM" },
-              arrivalTime: { type: Type.STRING, description: "HH:MM" },
-              from: { type: Type.STRING },
-              to: { type: Type.STRING },
+              departureTime: {
+                type: Type.STRING,
+                description:
+                  "Departure time in HH:MM format. If there is no departure (e.g., midnight split arrival or full halt day), you MUST output exactly '-'. Empty strings are STRICTLY FORBIDDEN. Values like 'N/A', 'NA', 'None', or 'Outstation' are STRICTLY FORBIDDEN. You must use exactly '-'.",
+              },
+              arrivalTime: {
+                type: Type.STRING,
+                description:
+                  "Arrival time in HH:MM format. If there is no arrival (e.g., midnight split departure or full halt day), you MUST output exactly '-'. Empty strings are STRICTLY FORBIDDEN. Values like 'N/A', 'NA', 'None', or 'Outstation' are STRICTLY FORBIDDEN. You must use exactly '-'.",
+              },
+              from: {
+                type: Type.STRING,
+                description:
+                  "Starting station name. If continuing a journey across midnight or pure halt, output exactly '-'. Empty strings are STRICTLY FORBIDDEN. Values like 'N/A', 'NA', 'None', or 'Outstation' are STRICTLY FORBIDDEN. You must use exactly '-'.",
+              },
+              to: {
+                type: Type.STRING,
+                description:
+                  "Destination station name. If continuing a journey across midnight or pure halt, output exactly '-'. Empty strings are STRICTLY FORBIDDEN. Values like 'N/A', 'NA', 'None', or 'Outstation' are STRICTLY FORBIDDEN. You must use exactly '-'.",
+              },
               absenceHours: { type: Type.NUMBER, description: "Total absence hours (numeric)" },
               baseRate: { type: Type.NUMBER, description: "Applicable base DA rate for the day (numeric)" },
               taPercentage: {
                 type: Type.STRING,
                 description:
-                  "Calculated TA percentage. Must be one of: '0%', '25%', '30%', '50%', '70%', '100%'. Values like '200%', '300%', '600%', etc., are STRICTLY FORBIDDEN unless applying CRITICAL RULE H (Continuous Night Stay / outstation halt with NO travel on those full days).",
+                  "Calculated TA percentage. Must be one of: '0%', '25%', '30%', '50%', '70%', '100%'. Values like '200%', '300%', etc., are STRICTLY FORBIDDEN unless applying the PURE HALT DAY rule.",
               },
               amount: { type: Type.NUMBER },
               objectOfJourney: { type: Type.STRING, description: "Extract the official reason for this travel from documents or text." },
@@ -2045,6 +2179,14 @@ app.post('/api/generate-ta', verifyToken, upload.fields([
         amount: toNumber(r?.amount),
       }));
     }
+
+    // ── Sanitize AI hallucinations before data reaches the Excel formatter ──────
+    // Fixes: bad time strings ("24:00", "00:00", "0:00"), bad station names
+    // ("Outstation", "None", ""), and enforces "-" for halt/high-percentage rows.
+    if (Array.isArray(travelData.ta_bill)) {
+      travelData.ta_bill = sanitizeTaBillRows(travelData.ta_bill);
+    }
+    // ─────────────────────────────────────────────────────────────────────────────
 
     let totalTaAmount = 0;
     for (const data of travelData.ta_bill || []) {
@@ -2188,16 +2330,32 @@ app.post('/api/generate-ta/preview', verifyToken, upload.fields([
             properties: {
               date: { type: Type.STRING, description: "DD/MM/YYYY" },
               trainNo: { type: Type.STRING },
-              departureTime: { type: Type.STRING, description: "HH:MM" },
-              arrivalTime: { type: Type.STRING, description: "HH:MM" },
-              from: { type: Type.STRING },
-              to: { type: Type.STRING },
+              departureTime: {
+                type: Type.STRING,
+                description:
+                  "Departure time in HH:MM format. If there is no departure (e.g., midnight split arrival or full halt day), you MUST output exactly '-'. Empty strings are STRICTLY FORBIDDEN. Values like 'N/A', 'NA', 'None', or 'Outstation' are STRICTLY FORBIDDEN. You must use exactly '-'.",
+              },
+              arrivalTime: {
+                type: Type.STRING,
+                description:
+                  "Arrival time in HH:MM format. If there is no arrival (e.g., midnight split departure or full halt day), you MUST output exactly '-'. Empty strings are STRICTLY FORBIDDEN. Values like 'N/A', 'NA', 'None', or 'Outstation' are STRICTLY FORBIDDEN. You must use exactly '-'.",
+              },
+              from: {
+                type: Type.STRING,
+                description:
+                  "Starting station name. If continuing a journey across midnight or pure halt, output exactly '-'. Empty strings are STRICTLY FORBIDDEN. Values like 'N/A', 'NA', 'None', or 'Outstation' are STRICTLY FORBIDDEN. You must use exactly '-'.",
+              },
+              to: {
+                type: Type.STRING,
+                description:
+                  "Destination station name. If continuing a journey across midnight or pure halt, output exactly '-'. Empty strings are STRICTLY FORBIDDEN. Values like 'N/A', 'NA', 'None', or 'Outstation' are STRICTLY FORBIDDEN. You must use exactly '-'.",
+              },
               absenceHours: { type: Type.NUMBER },
               baseRate: { type: Type.NUMBER },
               taPercentage: {
                 type: Type.STRING,
                 description:
-                  "Calculated TA percentage. Must be one of: '0%', '25%', '30%', '50%', '70%', '100%'. Values like '200%', '300%', '600%', etc., are STRICTLY FORBIDDEN unless applying CRITICAL RULE H (Continuous Night Stay / outstation halt with NO travel on those full days).",
+                  "Calculated TA percentage. Must be one of: '0%', '25%', '30%', '50%', '70%', '100%'. Values like '200%', '300%', etc., are STRICTLY FORBIDDEN unless applying the PURE HALT DAY rule.",
               },
               amount: { type: Type.NUMBER },
               objectOfJourney: { type: Type.STRING, description: "Extract the official reason for this travel from documents or text." },
@@ -2276,6 +2434,12 @@ app.post('/api/generate-ta/preview', verifyToken, upload.fields([
         amount: toNumber(r?.amount),
       }));
     }
+
+    // ── Sanitize AI hallucinations before returning preview data to the UI ───────
+    if (Array.isArray(travelData.ta_bill)) {
+      travelData.ta_bill = sanitizeTaBillRows(travelData.ta_bill);
+    }
+    // ─────────────────────────────────────────────────────────────────────────────
 
     let totalTaAmount = 0;
     for (const d of travelData.ta_bill || []) totalTaAmount += Number(d.amount) || 0;

@@ -1,20 +1,43 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
-</div>
+# TA & Contingency Bill Automator
 
-# Run and deploy your AI Studio app
+Web app for preparing **Travelling Allowance (TA)** and **contingency** bills: profile and journey data, PDF/Excel exports (including **Western Railway** journal layout), optional **Firebase** sign-in, **MongoDB** for settings and history, and **Gemini** for assisted flows where configured.
 
-This contains everything you need to run your app locally.
+## Prerequisites
 
-View your app in AI Studio: https://ai.studio/apps/ce5f0894-a894-401d-a496-7e9c204185cc
+- **Node.js** 20 or newer
 
-## Run Locally
-
-**Prerequisites:**  Node.js
-
+## Run locally
 
 1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+
+   ```bash
+   npm install
+   ```
+
+2. Environment: copy `.env.example` to `.env.local` and fill in what you need (see `.env.example` for `GEMINI_API_KEY`, `MONGODB_URI`, `VITE_FIREBASE_*`, etc.). Do not commit secrets.
+
+3. Start the dev server (Express + Vite):
+
+   ```bash
+   npm run dev
+   ```
+
+   Open the URL logged in the terminal (default base port is **3005**, or `PORT` from the environment).
+
+## Scripts
+
+| Command        | Description                    |
+| -------------- | ------------------------------ |
+| `npm run dev`  | Development server             |
+| `npm start`    | Same entry as dev (production-style run) |
+| `npm run build`| Vite production build (`dist/`) |
+| `npm run preview` | Preview production build      |
+| `npm run lint` | Typecheck (`tsc --noEmit`)   |
+
+## Deploy
+
+Use your host’s Node 20+ runtime. For **Render**, see `render.yaml` and set the same environment variables as in `.env.example` (including Firebase admin JSON for token verification where required).
+
+## License
+
+Private project unless you add an explicit license file.
