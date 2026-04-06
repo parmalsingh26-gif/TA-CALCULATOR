@@ -66,7 +66,7 @@ export default function Auth() {
     {
       icon: Sparkles,
       title: 'AI-powered TA',
-      desc: 'Turn journey details into structured TA rows with Gemini.',
+      desc: 'Turn journey details into structured TA rows with PSP AI.',
     },
     {
       icon: FileDown,
