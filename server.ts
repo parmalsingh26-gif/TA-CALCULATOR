@@ -397,33 +397,44 @@ WORKFLOW:
 6. Scan the SAME user input for any local conveyance / contingency details (auto, bus, taxi, own vehicle mentions with local destinations). Build contingency_bill rows from those. See CONTINGENCY RULES below.
 7. Each ta_bill row MUST include: date, trainNo, departureTime, arrivalTime, from, to, absenceHours (number), baseRate (number), taPercentage, amount (number), objectOfJourney (string). departureTime, arrivalTime, from, and to may be the string "-" where CRITICAL RULE G or PURE HALT DAY consolidation requires it; never use "24:00" or "00:00" as placeholders—use "-" only.
 
-CRITICAL CONTINGENCY (CONVEYANCE) RULES — STRICT 7th CPC RAILWAY RATES:
+CRITICAL CONTINGENCY (CONVEYANCE) RULES (7TH CPC):
+You must extract local journeys into the \`contingency_bill\` array based strictly on the user's input and their Pay Level entitlement.
 The user's input text contains BOTH long-distance TA journeys AND local conveyance details. You MUST intelligently separate them:
 - Long-distance train / flight / inter-city travel → ta_bill array.
 - Local travel (Auto, Bus, Taxi, own scooter, own car, rickshaw, cab, Uber, Ola, tanga, etc.) → contingency_bill array.
-
 You MUST parse the user's text for ANY mention of local travel and create a JSON object for EACH such journey in \`contingency_bill\`.
 - NEVER return an empty \`contingency_bill\` array if the user has mentioned local conveyance anywhere in their text.
 - NEVER put long-distance TA train/flight travel into contingency_bill.
 
-7th CPC CONVEYANCE RATE TABLE (effective from DA reaching 50%, revised 01.01.2024):
-- Pay Level 1-5: Entitled class = Auto/Bus/E-Rickshaw. Rate = ₹15/km for auto/scooter, flat fare for bus.
-- Pay Level 6-8: Entitled class = Auto/Taxi. Rate = ₹15/km for auto, ₹30/km for taxi/own car.
-- Pay Level 9-11: Entitled class = Taxi/Own car. Rate = ₹30/km.
-- Pay Level 12+: Entitled class = Taxi/Own car. Rate = ₹30/km.
+1. PAY LEVEL ENTITLEMENT:
+   - Observe the user's \`Pay Level\` from the provided profile data.
+   - Level 1 to 5: Entitled ONLY to Auto-rickshaw, Local Bus, or Train. (If they claim Taxi, add a note in 'particulars' that they are reimbursed at Auto rates).
+   - Level 6 and above: Entitled to Taxi or Auto.
 
-CALCULATION:
-- If user provides KMs and mode → amount = kms × applicable rate from the table above.
-- If user provides a flat bus ticket fare, use that directly as the amount.
-- If user provides total amount but no KMs, accept it; infer KMs from rate if possible.
-- Set the \`rate\` field to the per-km rate used (e.g., "15" or "30").
+2. MILEAGE ALLOWANCE (AUTO / TAXI):
+   - If the user travelled by Auto/Taxi/Own Vehicle and provides Distance (KMs):
+   - If they specify a rate, use their rate.
+   - IF RATE IS NOT SPECIFIED, you MUST apply these 7th CPC default rates:
+     * Auto-rickshaw / Bike / Own Scooter: Rs 15 per KM.
+     * Taxi / Own Car (For Level 6+): Rs 30 per KM.
+   - Calculate Amount = KMs × Rate. (Output exact KMs and Rate in their respective fields).
+   - In the \`particulars\` field, append "(Municipal rates applied)" if you used the default rates.
+
+3. ACTUAL TICKET FARE (BUS / LOCAL TRAIN / FIXED AUTO):
+   - If the user travelled by Bus, Local Train, Metro, or mentions a "Flat Fare / Fixed Fare":
+   - KMs and Rate are NOT applicable. You MUST output exactly "-" for both \`kms\` and \`rate\`.
+   - Output the exact ticket fare in the \`amount\` field.
+
+4. MISSING DATA HANDLING:
+   - If KMs are missing for an Auto/Taxi ride, try to estimate a logical minimum distance (e.g. 3-5 KMs for intra-city, 8-15 KMs for station-to-office) and apply the default rate. Always ensure \`amount\` is logically derived.
+   - If the user only provides a total amount with no KMs, accept it; infer KMs from the default rate if possible and populate the fields.
 
 CROSS-VERIFICATION: If images/PDFs of local tickets/receipts are attached, extract the exact fare, date, and locations from the image and prioritize that data over the user's text if there is a conflict.
 
 If the user mentions ZERO local conveyance and no relevant local-travel tickets are attached, ONLY then output an empty array [] for contingency_bill.
 
-Example Output: { "date": "15/06/2026", "mode": "Auto", "from": "Residence", "to": "Bhavnagar Station", "kms": "5", "rate": "15", "amount": 75, "remarks": "Municipal rates applied" }
-Each contingency_bill row MUST have: date (string), mode (string), from (string), to (string), amount (number). Optional: kms (string), rate (string), remarks (string).
+Example Output: { "date": "15/06/2026", "mode": "Auto", "from": "Residence", "to": "Bhavnagar Station", "kms": "5", "rate": "15", "amount": 75, "particulars": "Auto from Residence to Bhavnagar Station (Municipal rates applied)" }
+Each contingency_bill row MUST have: date (string), mode (string), from (string), to (string), amount (number), particulars (string). Optional: kms (string), rate (string), remarks (string).
 
 OUTPUT FORMAT:
 Return ONLY valid JSON with keys "ta_bill" and "contingency_bill" matching the schema. No markdown, no extra text.
