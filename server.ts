@@ -943,10 +943,10 @@ function buildGA31ExcelBuffer(params: ExcelBuildParams) {
   const cont = workbook.addWorksheet('Contingency');
   cont.views = [{ showGridLines: false }];
   cont.pageSetup = { paperSize: 9, orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0 };
-  cont.getColumn(1).width = 18;  // Date — wider so date + sig label fits fully
-  cont.getColumn(2).width = 44;  // Particulars
+  cont.getColumn(1).width = 22;  // Date / sig-block-A — widened so Head of Office fits without clipping
+  cont.getColumn(2).width = 40;  // Particulars / sig-block-B (Controlling Officer)
   cont.getColumn(3).width = 10;  // KM
-  cont.getColumn(4).width = 14;  // Rate
+  cont.getColumn(4).width = 14;  // Rate  (C+D merged for Employee)
   cont.getColumn(5).width = 14;  // Amount
 
   // Title
@@ -1058,8 +1058,9 @@ function buildGA31ExcelBuffer(params: ExcelBuildParams) {
   cFooter += 3;
 
   // ── 3-column signature block ──────────────────────────────────────────────
-  // Layout: [A-B] Head of Office | [C-D] Controlling Officer | [E] Employee
-  // Using this split avoids the leftmost block being cut by the print margin.
+  // Layout: [A] Head of Office | [B] Controlling Officer | [C+D] Employee
+  // A is widened (22), B is the wide Particulars col (40) — both standalone.
+  // C and D are merged together to give Employee block enough room.
   type SigLine = { left: string; center: string; right: string; isBold?: boolean; isBlank?: boolean };
   const sigLines: SigLine[] = [
     { left: 'Signature',                  center: 'Signature',                  right: 'Signature',                  isBold: true  },
@@ -1072,22 +1073,21 @@ function buildGA31ExcelBuffer(params: ExcelBuildParams) {
   for (const sl of sigLines) {
     const row = cont.getRow(cFooter);
 
-    // [A-B] Head of Office block — merge both so text has full room
-    cont.mergeCells(`A${cFooter}:B${cFooter}`);
+    // [A] Head of Office — single column A (wider at 22)
     row.getCell(1).value = sl.left;
     row.getCell(1).font = { bold: !!sl.isBold, size: 10 };
     row.getCell(1).alignment = { vertical: 'middle', horizontal: 'left', wrapText: false };
 
-    // [C-D] Controlling Officer block — merge so it's wide enough
+    // [B] Controlling Officer — single column B (wide Particulars col, 40)
+    row.getCell(2).value = sl.center;
+    row.getCell(2).font = { bold: !!sl.isBold, size: 10 };
+    row.getCell(2).alignment = { vertical: 'middle', horizontal: 'center', wrapText: false };
+
+    // [C+D] Employee — merge C and D for a spacious right block
     cont.mergeCells(`C${cFooter}:D${cFooter}`);
-    row.getCell(3).value = sl.center;
+    row.getCell(3).value = sl.right;
     row.getCell(3).font = { bold: !!sl.isBold, size: 10 };
     row.getCell(3).alignment = { vertical: 'middle', horizontal: 'center', wrapText: false };
-
-    // [E] Employee block — single column, right-most
-    row.getCell(5).value = sl.right;
-    row.getCell(5).font = { bold: !!sl.isBold, size: 10 };
-    row.getCell(5).alignment = { vertical: 'middle', horizontal: 'center', wrapText: false };
 
     row.height = sl.isBlank ? 14 : 22;
     cFooter++;
@@ -1407,10 +1407,10 @@ function buildWesternRailwayExcelBuffer(params: ExcelBuildParams) {
   const cont = workbook.addWorksheet('Contingency');
   cont.views = [{ showGridLines: false }];
   cont.pageSetup = { paperSize: 9, orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0 };
-  cont.getColumn(1).width = 18;  // Date — wider so date + sig label fits fully
-  cont.getColumn(2).width = 44;  // Particulars
+  cont.getColumn(1).width = 22;  // Date / sig-block-A — widened so Head of Office fits without clipping
+  cont.getColumn(2).width = 40;  // Particulars / sig-block-B (Controlling Officer)
   cont.getColumn(3).width = 10;  // KM
-  cont.getColumn(4).width = 14;  // Rate
+  cont.getColumn(4).width = 14;  // Rate  (C+D merged for Employee)
   cont.getColumn(5).width = 14;  // Amount
 
   // Title
@@ -1513,7 +1513,9 @@ function buildWesternRailwayExcelBuffer(params: ExcelBuildParams) {
   cTotalRow.commit();
 
   // ── WR Contingency Footer: 3-block Signature Row ────────────────────────────────────
-  // Layout: [A-B] Head of Office | [C-D] Controlling Officer | [E] Employee
+  // Layout: [A] Head of Office | [B] Controlling Officer | [C+D] Employee
+  // A widened (22), B is wide Particulars col (40) — standalone.
+  // C and D merged for Employee.
   type WrSigLine = { left: string; center: string; right: string; isBold?: boolean; isBlank?: boolean };
   const wrSigLines: WrSigLine[] = [
     { left: 'Signature',                  center: 'Signature',                  right: 'Signature',                  isBold: true  },
@@ -1525,19 +1527,22 @@ function buildWesternRailwayExcelBuffer(params: ExcelBuildParams) {
   ];
   for (const sl of wrSigLines) {
     const row = cont.getRow(cFooter);
-    cont.mergeCells(`A${cFooter}:B${cFooter}`);
+
+    // [A] Head of Office — single column A (wider at 22)
     row.getCell(1).value = sl.left;
     setFont(row.getCell(1), !!sl.isBold);
     row.getCell(1).alignment = { vertical: 'middle', horizontal: 'left', wrapText: false };
 
+    // [B] Controlling Officer — single column B (wide col, 40)
+    row.getCell(2).value = sl.center;
+    setFont(row.getCell(2), !!sl.isBold);
+    row.getCell(2).alignment = { vertical: 'middle', horizontal: 'center', wrapText: false };
+
+    // [C+D] Employee — merge C and D
     cont.mergeCells(`C${cFooter}:D${cFooter}`);
-    row.getCell(3).value = sl.center;
+    row.getCell(3).value = sl.right;
     setFont(row.getCell(3), !!sl.isBold);
     row.getCell(3).alignment = { vertical: 'middle', horizontal: 'center', wrapText: false };
-
-    row.getCell(5).value = sl.right;
-    setFont(row.getCell(5), !!sl.isBold);
-    row.getCell(5).alignment = { vertical: 'middle', horizontal: 'center', wrapText: false };
 
     row.height = sl.isBlank ? 14 : 22;
     cFooter++;
@@ -2841,6 +2846,27 @@ app.get('/api/train-status', async (req, res) => {
   if (process.env.RAILKIT_API_KEY) {
     try {
       const status = await trackTrain(trainNo.toString(), date.toString());
+      if (status && status.success && status.data) {
+        const rd = status.data;
+        const unified = {
+          trainName: rd.trainName,
+          trainNo: rd.trainNo,
+          date: rd.date,
+          currentStatus: rd.statusNote,
+          stations: (rd.timeline || [])
+            .filter((t: any) => t.type === 'stoppage')
+            .map((t: any) => ({
+              stationCode: t.stationCode,
+              stationName: t.stationName,
+              scheduledArrival: t.arrival?.scheduled,
+              actualArrival: t.arrival?.actual,
+              scheduledDeparture: t.departure?.scheduled,
+              actualDeparture: t.departure?.actual,
+              delay: t.arrival?.delay || t.departure?.delay
+            }))
+        };
+        return res.json({ source: 'railkit', data: unified });
+      }
       return res.json({ source: 'railkit', data: status });
     } catch (railkitErr: any) {
       const msg = String(railkitErr?.message ?? '').toLowerCase();
