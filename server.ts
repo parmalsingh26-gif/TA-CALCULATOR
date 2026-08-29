@@ -943,11 +943,11 @@ function buildGA31ExcelBuffer(params: ExcelBuildParams) {
   const cont = workbook.addWorksheet('Contingency');
   cont.views = [{ showGridLines: false }];
   cont.pageSetup = { paperSize: 9, orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0 };
-  cont.getColumn(1).width = 12;
-  cont.getColumn(2).width = 50;
-  cont.getColumn(3).width = 10;
-  cont.getColumn(4).width = 12;
-  cont.getColumn(5).width = 14;
+  cont.getColumn(1).width = 18;  // Date — wider so date + sig label fits fully
+  cont.getColumn(2).width = 44;  // Particulars
+  cont.getColumn(3).width = 10;  // KM
+  cont.getColumn(4).width = 14;  // Rate
+  cont.getColumn(5).width = 14;  // Amount
 
   // Title
   cont.mergeCells('A1:E2');
@@ -1057,36 +1057,39 @@ function buildGA31ExcelBuffer(params: ExcelBuildParams) {
   cont.getRow(cFooter + 2).height = 12;
   cFooter += 3;
 
-  // 3-column signature block: Head of Office (A-B) | Controlling Officer (C) | Employee (D-E)
-  const sigLines = [
-    ['Signature', 'Signature', 'Signature'],
-    ['Head of Office', 'Controlling Officer', 'Employee'],
-    ['', '', ''],
-    ['Designation ____________', 'Designation ____________', 'Designation ____________'],
-    ['Station : _______________', 'Station : _______________', 'Station : _______________'],
-    ['Date :  _________________', 'Date :  _________________', 'Date :  _________________'],
+  // ── 3-column signature block ──────────────────────────────────────────────
+  // Layout: [A-B] Head of Office | [C-D] Controlling Officer | [E] Employee
+  // Using this split avoids the leftmost block being cut by the print margin.
+  type SigLine = { left: string; center: string; right: string; isBold?: boolean; isBlank?: boolean };
+  const sigLines: SigLine[] = [
+    { left: 'Signature',                  center: 'Signature',                  right: 'Signature',                  isBold: true  },
+    { left: 'Head of Office',             center: 'Controlling Officer',         right: 'Employee',                   isBold: true  },
+    { left: '',                           center: '',                           right: '',                           isBlank: true },
+    { left: 'Designation : ___________',  center: 'Designation : ___________',  right: 'Designation : ___________'                },
+    { left: 'Station :  _______________', center: 'Station :  _______________',  right: 'Station :  _______________'                },
+    { left: 'Date :  _________________',  center: 'Date :  _________________',   right: 'Date :  _________________'                 },
   ];
-  for (const [left, center, right] of sigLines) {
+  for (const sl of sigLines) {
     const row = cont.getRow(cFooter);
 
-    // Column A-B: Head of Office (merge A+B for space)
+    // [A-B] Head of Office block — merge both so text has full room
     cont.mergeCells(`A${cFooter}:B${cFooter}`);
-    row.getCell(1).value = left;
-    row.getCell(1).font = left === 'Signature' || left === 'Head of Office' ? { bold: true, size: 10 } : { size: 10 };
+    row.getCell(1).value = sl.left;
+    row.getCell(1).font = { bold: !!sl.isBold, size: 10 };
     row.getCell(1).alignment = { vertical: 'middle', horizontal: 'left', wrapText: false };
 
-    // Column C: Controlling Officer (single column, centered)
-    row.getCell(3).value = center;
-    row.getCell(3).font = center === 'Signature' || center === 'Controlling Officer' ? { bold: true, size: 10 } : { size: 10 };
+    // [C-D] Controlling Officer block — merge so it's wide enough
+    cont.mergeCells(`C${cFooter}:D${cFooter}`);
+    row.getCell(3).value = sl.center;
+    row.getCell(3).font = { bold: !!sl.isBold, size: 10 };
     row.getCell(3).alignment = { vertical: 'middle', horizontal: 'center', wrapText: false };
 
-    // Columns D-E: Employee (merge D+E for space)
-    cont.mergeCells(`D${cFooter}:E${cFooter}`);
-    row.getCell(4).value = right;
-    row.getCell(4).font = right === 'Signature' || right === 'Employee' ? { bold: true, size: 10 } : { size: 10 };
-    row.getCell(4).alignment = { vertical: 'middle', horizontal: 'center', wrapText: false };
+    // [E] Employee block — single column, right-most
+    row.getCell(5).value = sl.right;
+    row.getCell(5).font = { bold: !!sl.isBold, size: 10 };
+    row.getCell(5).alignment = { vertical: 'middle', horizontal: 'center', wrapText: false };
 
-    row.height = left === '' ? 12 : 22;
+    row.height = sl.isBlank ? 14 : 22;
     cFooter++;
   }
 
@@ -1404,11 +1407,11 @@ function buildWesternRailwayExcelBuffer(params: ExcelBuildParams) {
   const cont = workbook.addWorksheet('Contingency');
   cont.views = [{ showGridLines: false }];
   cont.pageSetup = { paperSize: 9, orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0 };
-  cont.getColumn(1).width = 12;
-  cont.getColumn(2).width = 50;
-  cont.getColumn(3).width = 10;
-  cont.getColumn(4).width = 12;
-  cont.getColumn(5).width = 14;
+  cont.getColumn(1).width = 18;  // Date — wider so date + sig label fits fully
+  cont.getColumn(2).width = 44;  // Particulars
+  cont.getColumn(3).width = 10;  // KM
+  cont.getColumn(4).width = 14;  // Rate
+  cont.getColumn(5).width = 14;  // Amount
 
   // Title
   cont.mergeCells('A1:E2');
@@ -1509,42 +1512,37 @@ function buildWesternRailwayExcelBuffer(params: ExcelBuildParams) {
   cTotalRow.height = 18;
   cTotalRow.commit();
 
-  // ── WR Contingency Footer: Signature / Designation / Countersigned ──
-  let cFooter = cr + 1;
+  // ── WR Contingency Footer: 3-block Signature Row ────────────────────────────────────
+  // Layout: [A-B] Head of Office | [C-D] Controlling Officer | [E] Employee
+  type WrSigLine = { left: string; center: string; right: string; isBold?: boolean; isBlank?: boolean };
+  const wrSigLines: WrSigLine[] = [
+    { left: 'Signature',                  center: 'Signature',                  right: 'Signature',                  isBold: true  },
+    { left: 'Head of Office',             center: 'Controlling Officer',         right: 'Employee',                   isBold: true  },
+    { left: '',                           center: '',                           right: '',                           isBlank: true },
+    { left: 'Designation : ___________',  center: 'Designation : ___________',  right: 'Designation : ___________'                },
+    { left: 'Station :  _______________', center: 'Station :  _______________',  right: 'Station :  _______________'                },
+    { left: 'Date :  _________________',  center: 'Date :  _________________',   right: 'Date :  _________________'                 },
+  ];
+  for (const sl of wrSigLines) {
+    const row = cont.getRow(cFooter);
+    cont.mergeCells(`A${cFooter}:B${cFooter}`);
+    row.getCell(1).value = sl.left;
+    setFont(row.getCell(1), !!sl.isBold);
+    row.getCell(1).alignment = { vertical: 'middle', horizontal: 'left', wrapText: false };
 
-  // 2 empty spacer rows
-  cont.getRow(cFooter).height = 12;
-  cont.getRow(cFooter + 1).height = 12;
-  cFooter += 2;
+    cont.mergeCells(`C${cFooter}:D${cFooter}`);
+    row.getCell(3).value = sl.center;
+    setFont(row.getCell(3), !!sl.isBold);
+    row.getCell(3).alignment = { vertical: 'middle', horizontal: 'center', wrapText: false };
 
-  // Signature (merge C:E, right-aligned for full space)
-  cont.mergeCells(`A${cFooter}:B${cFooter}`);
-  cont.mergeCells(`C${cFooter}:E${cFooter}`);
-  cont.getCell(`C${cFooter}`).value = 'Signature : _________________';
-  setFont(cont.getCell(`C${cFooter}`), true);
-  cont.getCell(`C${cFooter}`).alignment = { vertical: 'middle', horizontal: 'right', wrapText: false };
-  cont.getRow(cFooter).height = 22;
-  cFooter++;
+    row.getCell(5).value = sl.right;
+    setFont(row.getCell(5), !!sl.isBold);
+    row.getCell(5).alignment = { vertical: 'middle', horizontal: 'center', wrapText: false };
 
-  // Designation (merge C:E, right-aligned for full space)
-  cont.mergeCells(`A${cFooter}:B${cFooter}`);
-  cont.mergeCells(`C${cFooter}:E${cFooter}`);
-  cont.getCell(`C${cFooter}`).value = 'Designation : ______________';
-  setFont(cont.getCell(`C${cFooter}`));
-  cont.getCell(`C${cFooter}`).alignment = { vertical: 'middle', horizontal: 'right', wrapText: false };
-  cont.getRow(cFooter).height = 22;
-  cFooter++;
+    row.height = sl.isBlank ? 14 : 22;
+    cFooter++;
+  }
 
-  // Spacer
-  cont.getRow(cFooter).height = 12;
-  cFooter++;
-
-  // Countersigned (merge A:B, left-aligned)
-  cont.mergeCells(`A${cFooter}:B${cFooter}`);
-  cont.getCell(`A${cFooter}`).value = 'Countersigned _________________';
-  setFont(cont.getCell(`A${cFooter}`), true);
-  cont.getCell(`A${cFooter}`).alignment = { vertical: 'middle', horizontal: 'left', wrapText: false };
-  cont.getRow(cFooter).height = 22;
 
   return workbook.xlsx.writeBuffer();
 }
