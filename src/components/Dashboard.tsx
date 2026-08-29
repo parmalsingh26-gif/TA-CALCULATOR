@@ -12,6 +12,7 @@ import {
   Clock,
   Shield,
   PenLine,
+  Save,
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { auth } from '../firebase';
@@ -19,6 +20,7 @@ import { signOut, onAuthStateChanged } from 'firebase/auth';
 import { toast } from 'sonner';
 import { SignedInBadge } from './SignedInBadge';
 import { TrainStatusChecker } from './TrainStatusChecker';
+import { ThemeToggle } from './ThemeToggle';
 /** Layered shadows for a crisp “raised / dimensional” look on the architect line (light header). */
 const architectNameDepthStyle: React.CSSProperties = {
   fontFamily: "'Cormorant Garamond', Georgia, 'Times New Roman', serif",
@@ -71,6 +73,26 @@ export default function Dashboard() {
   const templateInputRef = useRef<HTMLInputElement>(null);
   const documentsInputRef = useRef<HTMLInputElement>(null);
   const navigate = useNavigate();
+
+  // ── Auto-Save draft: restore on load, save on change ──
+  const DRAFT_KEY = 'ta-draft-manualDetails';
+  const [draftRestored, setDraftRestored] = useState(false);
+
+  useEffect(() => {
+    const saved = localStorage.getItem(DRAFT_KEY);
+    if (saved && !draftRestored) {
+      setFormData(prev => ({ ...prev, manualDetails: saved }));
+      setDraftRestored(true);
+      if (saved.trim()) toast.info('📋 Draft restored from last session', { duration: 3000 });
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (formData.manualDetails !== undefined) {
+      localStorage.setItem(DRAFT_KEY, formData.manualDetails);
+    }
+  }, [formData.manualDetails]);
 
   useEffect(() => {
     let cancelled = false;
@@ -317,17 +339,52 @@ export default function Dashboard() {
     });
   };
 
+  // ── CSV Export helper ──
+  const downloadCSV = () => {
+    if (!previewData) return;
+    const taRows: any[] = previewData.travelData?.ta_bill || [];
+    const contRows: any[] = previewData.travelData?.contingency_bill || [];
+
+    const escCSV = (v: any) => {
+      const s = String(v ?? '');
+      return s.includes(',') || s.includes('"') || s.includes('\n') ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const toCSV = (headers: string[], rows: any[][]) =>
+      [headers, ...rows].map(r => r.map(escCSV).join(',')).join('\n');
+
+    const taCSV = toCSV(
+      ['Date', 'Train No', 'Dep Time', 'Arr Time', 'From', 'To', 'Hours', 'TA %', 'Amount (Rs)'],
+      taRows.map(r => [r.date, r.trainNo, r.departureTime, r.arrivalTime, r.from, r.to, r.absenceHours, r.taPercentage, r.amount])
+    );
+    const contCSV = toCSV(
+      ['Date', 'Particulars', 'KM', 'Rate', 'Amount (Rs)'],
+      contRows.map(r => [r.date, r.particulars, r.km, r.rate, r.amount])
+    );
+
+    const combined = `TA BILL\n${taCSV}\n\nCONTINGENCY BILL\n${contCSV}`;
+    const blob = new Blob([combined], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `TA_Bill_${(formData.employeeName || 'Generated').replace(/\s+/g, '_')}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    URL.revokeObjectURL(url);
+    document.body.removeChild(a);
+    toast.success('Downloaded CSV');
+  };
+
   if (loadingProfile) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50">
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950">
         <div className="w-8 h-8 border-4 border-blue-600 border-t-transparent rounded-full animate-spin"></div>
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 font-sans pb-12">
-      <header className="sticky top-0 z-10 border-b border-slate-200 bg-gradient-to-b from-white via-white to-slate-50/90 shadow-sm">
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-sans pb-12">
+      <header className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-gradient-to-b from-white via-white to-slate-50/90 dark:from-slate-900 dark:via-slate-900 dark:to-slate-950/90 shadow-sm">
         <div className="mx-auto flex min-h-16 max-w-5xl items-center justify-between gap-3 px-4 py-2 sm:py-2.5">
           <div className="flex min-w-0 items-start gap-3 sm:items-center">
             <div className="mt-0.5 shrink-0 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-700 p-2 text-white shadow-md shadow-blue-600/25 ring-1 ring-blue-500/30 sm:mt-0">
@@ -357,20 +414,21 @@ export default function Dashboard() {
             {showAdminLink && (
               <a
                 href="/admin.html"
-                className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-50"
+                className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-50 dark:text-indigo-300 dark:hover:bg-indigo-950"
                 title="Admin dashboard"
               >
                 <Shield size={18} />
                 Admin
               </a>
             )}
-            <button onClick={() => navigate('/history')} className="p-2 text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors" title="History">
+            <ThemeToggle />
+            <button onClick={() => navigate('/history')} className="p-2 text-slate-500 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950 rounded-lg transition-colors" title="History">
               <Clock size={20} />
             </button>
-            <button onClick={() => navigate('/settings')} className="p-2 text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors" title="Settings">
+            <button onClick={() => navigate('/settings')} className="p-2 text-slate-500 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950 rounded-lg transition-colors" title="Settings">
               <Settings size={20} />
             </button>
-            <button onClick={handleLogout} className="p-2 text-slate-500 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors" title="Logout">
+            <button onClick={handleLogout} className="p-2 text-slate-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950 rounded-lg transition-colors" title="Logout">
               <LogOut size={20} />
             </button>
           </div>
@@ -475,15 +533,35 @@ export default function Dashboard() {
                 </div>
 
                 <div className="space-y-2">
-                  <label className="text-xs font-semibold text-slate-600">
-                    Journey & Contingency Details (Enter TA trains/halts AND local auto/bus details here)
-                  </label>
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-semibold text-slate-600 dark:text-slate-400">
+                      Journey & Contingency Details (Enter TA trains/halts AND local auto/bus details here)
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <span className="flex items-center gap-1 text-[10px] text-emerald-600 dark:text-emerald-400 font-medium">
+                        <Save size={10} /> Auto-saved
+                      </span>
+                      {formData.manualDetails && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFormData(prev => ({ ...prev, manualDetails: '' }));
+                            localStorage.removeItem(DRAFT_KEY);
+                            toast.info('Draft cleared');
+                          }}
+                          className="text-[10px] text-red-500 hover:text-red-700 font-medium underline"
+                        >
+                          Clear draft
+                        </button>
+                      )}
+                    </div>
+                  </div>
                   <textarea
                     name="manualDetails"
                     value={formData.manualDetails}
                     onChange={handleInputChange}
                     rows={12}
-                    className="w-full px-4 py-3 text-sm rounded-xl border border-slate-300 focus:border-blue-500 focus:ring-1 focus:ring-blue-500 outline-none transition-all resize-y"
+                    className="w-full px-4 py-3 text-sm rounded-xl border border-slate-300 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 focus:border-blue-500 focus:ring-1 focus:ring-blue-500 outline-none transition-all resize-y"
                     placeholder={`E.g.,\n\nTA Journey:\nDeparted HQ Surat on 12/10/2023 at 08:00 via Train 12345 to Ahmedabad. Arrived 14:00.\nReturned 13/10/2023 at 18:00 via Train 54321.\n\nLocal Conveyance:\n12/10/2023 - Auto from Surat station to office, 8 KMs, ₹120\n13/10/2023 - Bus ticket ₹15 from office to railway station`}
                   ></textarea>
                   <p className="text-[11px] text-slate-400">The AI will automatically separate train/flight journeys into TA Bill and local auto/bus/taxi fares into Contingency Bill.</p>
@@ -619,6 +697,9 @@ export default function Dashboard() {
                           </button>
                           <button type="button" onClick={() => downloadFromPreview('zip')} className="text-sm font-semibold px-4 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm transition-all hover:shadow-md">
                             ⬇ ZIP (Both)
+                          </button>
+                          <button type="button" onClick={downloadCSV} className="text-sm font-semibold px-4 py-2.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white shadow-sm transition-all hover:shadow-md">
+                            ⬇ CSV
                           </button>
                         </div>
                       </div>
