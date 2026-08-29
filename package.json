@@ -30,6 +30,7 @@
     "motion": "^12.23.24",
     "multer": "^2.1.1",
     "pdfkit": "^0.17.2",
+    "railkit": "^5.0.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-router-dom": "^7.13.2",

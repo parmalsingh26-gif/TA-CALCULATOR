@@ -18,7 +18,7 @@ import { auth } from '../firebase';
 import { signOut, onAuthStateChanged } from 'firebase/auth';
 import { toast } from 'sonner';
 import { SignedInBadge } from './SignedInBadge';
-
+import { TrainStatusChecker } from './TrainStatusChecker';
 /** Layered shadows for a crisp “raised / dimensional” look on the architect line (light header). */
 const architectNameDepthStyle: React.CSSProperties = {
   fontFamily: "'Cormorant Garamond', Georgia, 'Times New Roman', serif",
@@ -783,6 +783,8 @@ export default function Dashboard() {
             </div>
           </div>
         </div>
+
+        <TrainStatusChecker />
       </main>
     </div>
   );

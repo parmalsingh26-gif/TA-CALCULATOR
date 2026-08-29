@@ -14,7 +14,7 @@ import fs from 'fs';
 import dotenv from 'dotenv';
 import net from 'net';
 import { fileURLToPath } from 'url';
-
+import { configure as configureRailkit, trackTrain } from 'railkit';
 // Load environment variables from .env.local (preferred) or .env.
 // Be robust to different working directories by trying both:
 // - process.cwd() (how the process was launched)
@@ -37,6 +37,14 @@ const PREFERRED_PORT = Number(process.env.PORT) || 3005;
 console.log(
   `Env loaded: GEMINI_API_KEY=${process.env.GEMINI_API_KEY ? 'set' : 'missing'}, PORT=${process.env.PORT || '(default)'}`
 );
+
+// Configure railkit
+if (process.env.RAILKIT_API_KEY) {
+  configureRailkit(process.env.RAILKIT_API_KEY);
+  console.log('RailKit configured with API key.');
+} else {
+  console.log('RAILKIT_API_KEY missing. Train status feature might not work.');
+}
 
 // Indian currency number to words (Rupees) with Lakhs/Crores.
 // Example: 5400 -> "Five Thousand Four Hundred Only"
@@ -418,7 +426,7 @@ You MUST parse the user's text for ANY mention of local travel and create a JSON
      * Auto-rickshaw / Bike / Own Scooter: Rs 15 per KM.
      * Taxi / Own Car (For Level 6+): Rs 30 per KM.
    - Calculate Amount = KMs × Rate. (Output exact KMs and Rate in their respective fields).
-   - In the \`particulars\` field, append "(Municipal rates applied)" if you used the default rates.
+   - Do NOT append "(Municipal rates applied)" or any such note to the \`particulars\` field. Keep particulars concise: "Auto from X to Y".
 
 3. ACTUAL TICKET FARE (BUS / LOCAL TRAIN / FIXED AUTO):
    - If the user travelled by Bus, Local Train, Metro, or mentions a "Flat Fare / Fixed Fare":
@@ -433,7 +441,7 @@ CROSS-VERIFICATION: If images/PDFs of local tickets/receipts are attached, extra
 
 If the user mentions ZERO local conveyance and no relevant local-travel tickets are attached, ONLY then output an empty array [] for contingency_bill.
 
-Example Output: { "date": "15/06/2026", "mode": "Auto", "from": "Residence", "to": "Bhavnagar Station", "kms": "5", "rate": "15", "amount": 75, "particulars": "Auto from Residence to Bhavnagar Station (Municipal rates applied)" }
+Example Output: { "date": "15/06/2026", "mode": "Auto", "from": "Residence", "to": "Bhavnagar Station", "kms": "5", "rate": "15", "amount": 75, "particulars": "Auto from Residence to Bhavnagar Station" }
 Each contingency_bill row MUST have: date (string), mode (string), from (string), to (string), amount (number), particulars (string). Optional: kms (string), rate (string), remarks (string).
 
 OUTPUT FORMAT:
@@ -468,8 +476,12 @@ type ContingencyRow = {
  * format (particulars/km) used by the Excel builders — keeps Excel logic 100% untouched.
  */
 function normalizeContingencyRows(raw: any[]): ContingencyRow[] {
+  // Strip any "Municipal rates applied" note (case-insensitive) that AI may have appended.
+  const stripMunicipal = (s: string) =>
+    s.replace(/\s*\(municipal rates applied\)/gi, '').replace(/\s*\(municipal rate applied\)/gi, '').trim();
+
   return raw.map((r: any) => {
-    // Build "particulars" from mode + from + to (+ remarks) if not already present
+    // Build "particulars" from mode + from + to if not already present
     let particulars = r.particulars;
     if (!particulars || String(particulars).trim() === '') {
       const parts: string[] = [];
@@ -477,8 +489,26 @@ function normalizeContingencyRows(raw: any[]): ContingencyRow[] {
       if (r.from && r.to) parts.push(`from ${r.from} to ${r.to}`);
       else if (r.from) parts.push(`from ${r.from}`);
       else if (r.to) parts.push(`to ${r.to}`);
-      if (r.remarks) parts.push(`(${r.remarks})`);
+      // Do NOT append remarks like "Municipal rates applied" — keep it clean
       particulars = parts.join(' ') || '-';
+    } else {
+      // AI already built particulars — but it may have double-appended mode+from+to.
+      // Pattern: "Auto from X to Y (Auto from X to Y (Municipal rates applied))"
+      // Strip the inner duplicate that starts after the first closing parenthesis-like repetition.
+      particulars = String(particulars);
+      // Remove any "Municipal rates applied" note regardless of position
+      particulars = stripMunicipal(particulars);
+      // Fix duplicate suffix: "...to Y (Auto from X to Y)" → "...to Y"
+      particulars = particulars.replace(/\(([^()]+)\)\s*\(\1\)/g, '($1)'); // exact dupe pairs
+      // More aggressive: if the string repeats itself with a parenthesised copy at the end, remove the copy
+      const half = Math.floor(particulars.length / 2);
+      const first = particulars.slice(0, half).trim();
+      const secondRaw = particulars.slice(half).trim();
+      // Remove wrapping parens from second half if it's just a parenthesised repeat of first
+      const secondUnwrapped = secondRaw.replace(/^\((.+)\)$/, '$1').trim();
+      if (secondUnwrapped.toLowerCase() === first.toLowerCase()) {
+        particulars = first;
+      }
     }
     return {
       date: r.date ?? '-',
@@ -780,8 +810,17 @@ function buildGA31ExcelBuffer(params: ExcelBuildParams) {
     row.getCell(7).numFmt = '0.00';
     row.getCell(9).numFmt = '#,##0.00';
     const ojText = String(d?.objectOfJourney ?? '');
-    const wrapLines = ojText ? Math.ceil(ojText.length / approxCharsPerWrappedLine) : 1;
-    row.height = Math.min(120, Math.max(18, 12 + wrapLines * 14));
+    const ojWrapLines = ojText ? Math.ceil(ojText.length / approxCharsPerWrappedLine) : 1;
+    // Also account for date cell (col 1, ~12 chars wide): if date contains newline or is long, it needs more height
+    const dateText = String(d?.date ?? '');
+    const dateLines = dateText.split(/\n/).length;
+    // from/to can also wrap (col width ~16 chars each)
+    const fromText = String(d?.from ?? '');
+    const toText = String(d?.to ?? '');
+    const fromWrapLines = fromText ? Math.ceil(fromText.length / 16) : 1;
+    const toWrapLines = toText ? Math.ceil(toText.length / 16) : 1;
+    const maxLines = Math.max(ojWrapLines, dateLines, fromWrapLines, toWrapLines);
+    row.height = Math.min(160, Math.max(20, 14 + maxLines * 16));
     row.commit();
   }
 
@@ -978,8 +1017,9 @@ function buildGA31ExcelBuffer(params: ExcelBuildParams) {
     row.getCell(5).numFmt = '#,##0.00';
     // Dynamic row height based on Particulars text length
     const partText = String(d?.particulars ?? '');
-    const wrapLines = Math.max(1, Math.ceil(partText.length / 48));
-    row.height = Math.min(80, Math.max(18, 12 + wrapLines * 14));
+    // Col B (particulars) is ~55 chars wide in GA31 format
+    const wrapLines = Math.max(1, Math.ceil(partText.length / 55));
+    row.height = Math.min(100, Math.max(20, 14 + wrapLines * 16));
     row.commit();
   }
   const cTotalRow = cont.getRow(cr);
@@ -1451,8 +1491,9 @@ function buildWesternRailwayExcelBuffer(params: ExcelBuildParams) {
     row.getCell(5).numFmt = '#,##0.00';
     // Dynamic row height based on Particulars text length
     const partText = String(d?.particulars ?? '');
-    const wrapLines = Math.max(1, Math.ceil(partText.length / 48));
-    row.height = Math.min(80, Math.max(18, 12 + wrapLines * 14));
+    // Col B (particulars) is ~55 chars wide in WR format
+    const wrapLines = Math.max(1, Math.ceil(partText.length / 55));
+    row.height = Math.min(100, Math.max(20, 14 + wrapLines * 16));
     row.commit();
   }
   const cTotalRow = cont.getRow(cr);
@@ -2788,6 +2829,70 @@ app.post('/api/generate-ta/render', verifyToken, express.json({ limit: '2mb' }),
   } catch (error: any) {
     console.error("Error rendering TA:", error);
     res.status(500).json({ error: error.message || "An error occurred during processing." });
+  }
+});
+
+// Train Status API Endpoint — railkit primary, Gemini fallback when quota exhausted
+app.get('/api/train-status', async (req, res) => {
+  const { trainNo, date } = req.query; // date format expected: DD-MM-YYYY
+  if (!trainNo || !date) {
+    return res.status(400).json({ error: 'trainNo and date (DD-MM-YYYY) are required.' });
+  }
+
+  // ── 1. Try railkit first ──────────────────────────────────────────────────
+  if (process.env.RAILKIT_API_KEY) {
+    try {
+      const status = await trackTrain(trainNo.toString(), date.toString());
+      return res.json({ source: 'railkit', data: status });
+    } catch (railkitErr: any) {
+      const msg = String(railkitErr?.message ?? '').toLowerCase();
+      // Only fall through to Gemini if the error is quota/limit related
+      const isQuota = msg.includes('quota') || msg.includes('limit') || msg.includes('429') ||
+                      msg.includes('exceeded') || msg.includes('request') || msg.includes('unauthorized');
+      if (!isQuota) {
+        // Non-quota error (bad train no, network issue etc.) — return it directly
+        return res.status(502).json({ error: railkitErr.message || 'RailKit error' });
+      }
+      console.warn('RailKit quota exhausted, falling back to Gemini AI.');
+    }
+  }
+
+  // ── 2. Gemini fallback ────────────────────────────────────────────────────
+  if (!process.env.GEMINI_API_KEY) {
+    return res.status(503).json({ error: 'No API key available (RailKit quota exhausted, Gemini key missing).' });
+  }
+  try {
+    const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+    const prompt = `You are an Indian Railways information assistant.
+
+Provide the train running status for Train Number ${trainNo} on date ${date}.
+Return a JSON object with the following structure:
+{
+  "trainName": "<train name>",
+  "trainNo": "${trainNo}",
+  "date": "${date}",
+  "disclaimer": "This is an AI-generated estimate based on scheduled times. For real-time accuracy, verify on NTES/RailRadar.",
+  "stations": [
+    {
+      "stationCode": "<code>",
+      "stationName": "<name>",
+      "scheduledArrival": "<HH:MM or -- for origin>",
+      "scheduledDeparture": "<HH:MM or -- for destination>",
+      "dayCount": <1 or 2 etc>
+    }
+  ]
+}
+Return ONLY the JSON, no markdown.`;
+    const geminiRes = await ai.models.generateContent({
+      model: 'gemini-2.0-flash',
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    });
+    const raw = (geminiRes.text ?? '').replace(/```json|```/g, '').trim();
+    const parsed = JSON.parse(raw);
+    return res.json({ source: 'gemini-fallback', data: parsed });
+  } catch (geminiErr: any) {
+    console.error('Gemini fallback also failed:', geminiErr);
+    return res.status(500).json({ error: 'Both RailKit and Gemini failed. ' + (geminiErr.message || '') });
   }
 });
 
