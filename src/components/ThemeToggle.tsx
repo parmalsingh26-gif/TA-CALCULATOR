@@ -22,11 +22,11 @@ export function ThemeToggle() {
     <button
       onClick={() => setDark(v => !v)}
       title={dark ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-      className={
+      className={`
         relative inline-flex items-center justify-center w-9 h-9 rounded-lg
         transition-all duration-200
         
-      }
+      `}
     >
       {dark
         ? <Sun size={18} className="animate-pulse-once" />
